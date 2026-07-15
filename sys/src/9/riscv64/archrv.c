@@ -34,7 +34,6 @@ enum {
 	 */
 	Minns = 0,		/* ns from now to avoid sending ipi */
 
-	Livedangerously = 0,	/* flag: don't reset when sbi lies */
 	Reservedways = 1,  /* we need 1 l[23] cache way unenabled as cache */
 };
 
@@ -79,11 +78,6 @@ struct Pagingmode {
 enum Sbihartsts {			/* results of sbihartstatus */
 	Hstarted, Hstopped, Hstartpend, Hstoppend,
 	Hsuspended, Hsuspendpend, Hresumepend,
-};
-
-char *hartstates[] = {
-	"started", "stopped", "start_pending", "stop_pending",
-	"suspended", "suspend_pending", "resume_pending",
 };
 
 extern int nrdy;			/* from proc.c */
@@ -841,186 +835,55 @@ idlewake(void)
 }
 
 /*
- * SBI sometimes reports one or two incorrect, random hart(s) as started,
- * especially for the current hart.  Could just start them all; will that work
- * if status is wrong?  It would be good not to have renegade harts running
- * random code, yet we currently have no way to suspend them.
- */
-
-static vlong
-gethartstate(int hart)
-{
-	vlong state;
-	Hart *hartst;
-
-	if (m->hartid == hart)
-		return Hstarted;		/* never query my own state */
-	state = sbihartstatus(hart);
-	if (state >= 0) {
-		hartst = &harts[hart];
-		if (hartst->havestate)
-			return hartst->state;
-		/* sbi lies */
-		hartst->state = state;
-		hartst->running = (state == Hstarted);
-		coherence();
-		hartst->havestate = 1;
-	}
-	return state;
-}
-
-/*
- * on p550, sbi lies, so we're trying to fake initial states.
- * if we don't get all harts running, we don't get plic interrupts.
- */
-static void
-hartstatesinit(void)
-{
-	int hart, state;
-	Hart *hartst;
-
-	assert(m->machno == 0);
-	for (hart = soc.hobbled; hart < HARTMAX; hart++) {
-		if (m->hartid == hart)
-			continue;		/* never query my own state */
-		state = sbihartstatus(hart);
-		if (state < 0)
-			continue;		/* not a real hart */
-		hartst = &harts[hart];
-		if (hartst->havestate)
-			continue;
-		hartst->state = (hart == m->hartid? Hstarted: Hstopped);
-		hartst->running = hartst->state == Hstarted;
-		coherence();
-		hartst->havestate = 1;
-	}
-}
-
-static void
-getallhartstates(void)
-{
-	int hart;
-
-	for (hart = soc.hobbled; hart < HARTMAX; hart++)
-		gethartstate(hart);
-}
-
-static void
-startagain(void)
-{
-	iprint("resetting the system.\n");
-	delay(5);
-	/*
-	 * we are cpu0 and unsure of the states of other cores,
-	 * but a system reset will fix that.
-	 */
-	archreset();
-	for(;;)
-		;		/* archreset does not return */
-}
-
-static int
-stophart(int hart, int state)
-{
-	/*
-	 * hart is probably started but not running our code, at least
-	 * not at our start address.  sbi or u-boot bug?
-	 * if only there were a way to reset a single hart...
-	 */
-	iprint("hart %d in state %s on sbi hsm system; not sending it an IPI.\n",
-		hart, hartstates[state]);
-	if (!Livedangerously)
-		/* there's really nothing we can do but start over and hope. */
-		startagain();
-
-	state = gethartstate(hart);
-	if (state < 0)
-		iprint("can't get hart %d status\n", hart);
-	else if (state != Hstopped) {
-		iprint("can't stop hart %d in state %s\n",
-			hart, hartstates[state]);
-		return -1;
-	}
-	return state;
-}
-
-/*
- * start any stopped cpus at cpumain.  some or all may already be started,
- * but we are going to make the unwarranted assumption that systems
- * with SBI HSM calls only start one cpu initially (the only other
- * legitimate configuration is to start them all at once).
- * if sbi started multiple harts, what address would it start them at?
- * stopped cpus will not be waiting but need to be started.
+ * Start every secondary hart at cpumain (l.s); each lands in cpustart().
  *
- * simulate the non-hsm near-simultaneous start up of all harts
- * except 0 if it's hobbled (for running and managing the others).
+ * We deliberately do NOT consult sbihartstatus.  It has been observed to
+ * misreport hart state on some SBI implementations (notably the SiFive
+ * p550), and it isn't needed: sbihartstart is itself authoritative and
+ * self-correcting.  It starts a genuinely-stopped hart (Sbiok), is a
+ * harmless no-op on one that's already running (Sbialreadyavail), and per
+ * the SBI spec will not divert a hart that isn't ours to start.  So we just
+ * attempt to start each candidate and act on the return code; a started hart
+ * proves it's really alive by setting harts[].running and bumping
+ * sys->nonline in cpustart.  A hart SBI claims to have started but that never
+ * reaches cpustart is the p550 failure mode; we can detect it but not fix it
+ * from S-mode, so we only warn.
+ *
+ * On this SoC hart ids are contiguous from 0, so conf.nmach (== the DTB's
+ * hartcnt) doubles as the hart-id ceiling.  Called only when SBI is present
+ * (see mpinit).  Renegade harts running outside SBI HSM control are a
+ * separate problem, not addressable here.
  */
 void
 hsmstartall(void)
 {
-	int hart, state, col;
-	Hart *hartst;
+	int hart;
+	vlong r;
 
-	// hartstatesinit();
-	getallhartstates();
-
-	/*
-	 * print incorrect sbi states, ensure other harts are stopped.
-	 * skip possibly weird management hart(s).
-	 */
-	for (hart = soc.hobbled; hart < HARTMAX; hart++) {
-		hartst = &harts[hart];
-		state = (hartst->havestate? hartst->state: -1);
-		if (state < 0)
-			continue;
-		/* cpu0's sbi hart state doesn't matter; we don't start it. */
-		if (hart != m->hartid &&
-		    (state == Hstarted) != hartst->running) {
-			iprint("sbi status for hart %d (%s) is wrong; "
-				"it's %srunning this kernel\n", hart,
-				hartstates[state], hartst->running? "": "not ");
-			if (!Livedangerously)
-				startagain();
-		}
-	}
-
-	/*
-	 * start any stopped harts, up to *ncpu of them.  We index Mach by
-	 * hartid, and on this SoC hart ids are contiguous from 0, so
-	 * conf.nmach doubles as the hart-id ceiling.
-	 */
-	col = 0;
 	for (hart = soc.hobbled; hart < HARTMAX && hart < conf.nmach; hart++) {
-		if (hart == m->hartid) {
-			iprint("hart %d is me, already running\n", hart);
-			continue;
-		}
-		hartst = &harts[hart];
-		if (hartst->running) {		/* trust hartstate over sbi */
-			iprint("hart %d already running\n", hart);
-			continue;
-		}
+		if (hart == m->hartid)
+			continue;		/* that's me, already running */
 
-		/* we think hart is not running; does sbi agree? */
-		state = (hartst->havestate? hartst->state: -1);
-		if (state < 0)
-			continue;		/* not a real hart */
-		if (state != Hstopped && state != Hsuspended)
-			if (stophart(hart, state) < 0)
-				continue;
-
-		if (sbihartstart(hart, PADDR(cpumain), hart) < 0)
-			/*
-			 * opensbi source says failure to start puts a hart
-			 * into stopped state, so it should be ready to go now.
-			 */
-			if (sbihartstart(hart, PADDR(cpumain), hart) < 0) {
-				iprint("sbi can't start hart %d\n", hart);
-				continue;
-			}
-		iprint("sbi started hart %d; ", hart);
-		/* give time to start & bump hartcnt; stagger startups */
-		delay(250);
+		r = sbihartstart(hart, PADDR(cpumain), hart);
+		switch (r) {
+		case Sbiok:
+			/* stagger startups; give it time to reach cpustart */
+			delay(250);
+			if (!harts[hart].running)
+				iprint("hart %d: sbi started it but it's not "
+					"online\n", hart);
+			break;
+		case Sbialreadyavail:
+		case Sbialreadystarted:
+			/* already running (e.g. it was the sbi boot hart) */
+			break;
+		case Sbibadparam:
+			break;			/* not a real/eligible hart */
+		default:
+			iprint("hart %d: sbi won't start it: error %lld\n",
+				hart, r);
+			break;
+		}
 	}
 }
 

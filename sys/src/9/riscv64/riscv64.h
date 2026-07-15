@@ -322,6 +322,18 @@ enum {				/* [MS]ENVCFG */
 };
 
 /* SBI stuff */
+enum {			/* standard SBI error codes, returned in a0 (RISC-V SBI spec) */
+	Sbiok		=  0,	/* SBI_SUCCESS */
+	Sbifailed	= -1,	/* SBI_ERR_FAILED */
+	Sbiunsupported	= -2,	/* SBI_ERR_NOT_SUPPORTED */
+	Sbibadparam	= -3,	/* SBI_ERR_INVALID_PARAM */
+	Sbidenied	= -4,	/* SBI_ERR_DENIED */
+	Sbibadaddr	= -5,	/* SBI_ERR_INVALID_ADDRESS */
+	Sbialreadyavail	= -6,	/* SBI_ERR_ALREADY_AVAILABLE (hart already started) */
+	Sbialreadystarted = -7,	/* SBI_ERR_ALREADY_STARTED */
+	Sbialreadystopped = -8,	/* SBI_ERR_ALREADY_STOPPED */
+};
+
 #define HSM	0x48534dLL
 #define HSMSUSP	3
 #define SRST	0x53525354	/* ('S'<<24|'R'<<16|'S'<<8|'T') */
