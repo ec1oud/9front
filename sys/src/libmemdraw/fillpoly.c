@@ -5,6 +5,7 @@
 #include <memlayer.h>
 
 typedef struct Seg	Seg;
+typedef struct Fill	Fill;
 
 struct Seg
 {
@@ -19,25 +20,43 @@ struct Seg
 	long	d;
 };
 
+/*
+ * What xscan does with a span.  The span arrives as the pixels
+ * [x, x2) of row iy; an emitter that wants sub-pixel positions gets
+ * them from the scan converter instead (see _memfillpolyaa).
+ */
+typedef void Emitfn(Fill*, long, long);
+
+struct Fill
+{
+	Memimage	*dst;
+	Memimage	*src;
+	Point		sp;
+	int		op;
+	int		iy;		/* row the current span is on */
+};
+
 static	void	zsort(Seg**, Seg**);
 static	int	ycompare(void*, void*);
 static	int	xcompare(void*, void*);
 static	int	zcompare(void*, void*);
-static	void	xscan(Memimage*, Seg**, Seg*, int, int, Memimage*, Point, int, int, int);
+static	void	xscan(Fill*, Seg**, Seg*, int, int, int, int, Emitfn*);
 static	void	yscan(Memimage*, Seg**, Seg*, int, int, Memimage*, Point, int, int);
 
 static void
-fillline(Memimage *dst, int left, int right, int y, Memimage *src, Point p, int op)
+fillemit(Fill *f, long left, long right)
 {
 	Rectangle r;
+	Point p;
 
 	r.min.x = left;
-	r.min.y = y;
+	r.min.y = f->iy;
 	r.max.x = right;
-	r.max.y = y+1;
+	r.max.y = f->iy+1;
+	p = f->sp;
 	p.x += left;
-	p.y += y;
-	memdraw(dst, r, src, p, memopaque, p, op);
+	p.y += f->iy;
+	memdraw(f->dst, r, f->src, p, memopaque, p, f->op);
 }
 
 static void
@@ -65,6 +84,7 @@ _memfillpolysc(Memimage *dst, Point *vert, int nvert, int w, Memimage *src, Poin
 {
 	Seg **seg, *segtab;
 	Point p0;
+	Fill f;
 	int i;
 
 	if(nvert <= 0)
@@ -99,7 +119,12 @@ _memfillpolysc(Memimage *dst, Point *vert, int nvert, int w, Memimage *src, Poin
 	if(!fixshift)
 		fixshift = 1;
 
-	xscan(dst, seg, segtab, nvert, w, src, sp, detail, fixshift, op);
+	f.dst = dst;
+	f.src = src;
+	f.sp = sp;
+	f.op = op;
+	f.iy = 0;
+	xscan(&f, seg, segtab, nvert, w, detail, fixshift, fillemit);
 	if(detail)
 		yscan(dst, seg, segtab, nvert, w, src, sp, fixshift, op);
 
@@ -146,12 +171,15 @@ smuldivmod(long x, long y, long z, long *mod)
 }
 
 static void
-xscan(Memimage *dst, Seg **seg, Seg *segtab, int nseg, int wind, Memimage *src, Point sp, int detail, int fixshift, int op)
+xscan(Fill *f, Seg **seg, Seg *segtab, int nseg, int wind, int detail, int fixshift, Emitfn *emit)
 {
 	long y, maxy, x, x2, xerr, xden, onehalf;
 	Seg **ep, **next, **p, **q, *s;
 	long n, i, iy, cnt, ix, ix2, minx, maxx;
+	Rectangle clipr;
 	Point pt;
+
+	clipr = f->dst->clipr;
 
 	for(i=0, s=segtab, p=seg; i<nseg; i++, s++) {
 		*p = s;
@@ -178,15 +206,15 @@ xscan(Memimage *dst, Seg **seg, Seg *segtab, int nseg, int wind, Memimage *src, 
 	if(fixshift)
 		onehalf = 1 << (fixshift-1);
 
-	minx = dst->clipr.min.x;
-	maxx = dst->clipr.max.x;
+	minx = clipr.min.x;
+	maxx = clipr.max.x;
 
 	y = seg[0]->p0.y;
-	if(y < (dst->clipr.min.y << fixshift))
-		y = dst->clipr.min.y << fixshift;
+	if(y < (clipr.min.y << fixshift))
+		y = clipr.min.y << fixshift;
 	iy = (y + onehalf) >> fixshift;
 	y = (iy << fixshift) + onehalf;
-	maxy = dst->clipr.max.y << fixshift;
+	maxy = clipr.max.y << fixshift;
 
 	ep = next = seg;
 
@@ -265,7 +293,8 @@ xscan(Memimage *dst, Seg **seg, Seg *segtab, int nseg, int wind, Memimage *src, 
 				ix = (x + x2) >> (fixshift+1);
 				ix2 = ix+1;
 			}
-			fillline(dst, ix, ix2, iy, src, sp, op);
+			f->iy = iy;
+			(*emit)(f, ix, ix2);
 		}
 		y += (1<<fixshift);
 		iy++;
