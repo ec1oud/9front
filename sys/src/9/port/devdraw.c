@@ -151,7 +151,9 @@ struct DScreen
 	DScreen*	next;
 };
 
-static	Draw		sdraw;
+static	Draw		sdraw = {
+	.antialias = 1,
+};
 	QLock	drawlock;
 
 static	Memimage	*screenimage;
