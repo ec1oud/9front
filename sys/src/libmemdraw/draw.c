@@ -41,7 +41,14 @@ extern Pool* imagmem;
 
 static void mktables(void);
 typedef int Subdraw(Memdrawparam*);
-static Subdraw chardraw, alphadraw, memoptdraw;
+
+/*
+ * Clear to force the general per-pixel path instead of alphaoptdraw,
+ * so that the two can be compared on one binary.  See /dev/draw/ctl.
+ */
+int	_memfastblend = 1;
+
+static Subdraw chardraw, alphadraw, alphaoptdraw, memoptdraw;
 
 static Memimage*	memones;
 static Memimage*	memzeros;
@@ -171,6 +178,14 @@ memimagedraw(Memimage *dst, Rectangle r, Memimage *src, Point p0, Memimage *mask
 	 * Solid source color being painted through a boolean mask onto a high res image.
 	 */
 	if(chardraw(&par))
+		return;
+
+	/*
+	 * Antialiased shapes and greyscale fonts.
+	 * Solid source color being painted through an 8-bit greyscale
+	 * mask onto a 32-bit image.
+	 */
+	if(alphaoptdraw(&par))
 		return;
 
 	/*
@@ -2251,6 +2266,95 @@ memoptdraw(Memdrawparam *par)
 		return 1;
 	}
 	return 0;	
+}
+
+/*
+ * Antialiased shapes and greyscale fonts.
+ * Solid opaque color through an 8-bit greyscale mask onto a 32-bit image.
+ * This is the case alphadraw is slowest at, and the one both the
+ * antialiased geometry and the greyscale fonts land in.
+ *
+ * The four bytes of a pixel are spread into the four 16-bit lanes of a
+ * uvlong, so one multiply-add does the whole pixel where CALC42 needs
+ * two.  The lanes come out permuted (b0 b2 b1 b3) but identically so for
+ * source and destination, and the blend is per-byte, so it does not
+ * matter -- and neither does the byte order of the machine.  Results are
+ * bit-identical to CALC42, which is what alphadraw would have computed.
+ */
+static int
+alphaoptdraw(Memdrawparam *par)
+{
+	int dx, dy, y, ma;
+	ulong v, maskwid, dstwid;
+	uchar *mp, *wp, *m;
+	ulong *wl, *ewl, *p0;
+	uvlong s8, d8, q, m8, h8;
+	union { uchar b[4]; ulong l; } sb;	/* aligned, cf. chardraw */
+	Memimage *mask, *src, *dst;
+
+	mask = par->mask;
+	src = par->src;
+	dst = par->dst;
+
+	if(!_memfastblend
+	|| (par->state&(Replsrc|Simplesrc|Replmask)) != (Replsrc|Simplesrc)
+	|| mask->chan != GREY8 || src->flags&Falpha
+	|| dst->depth != 32 || (dst->flags&(Fgrey|Falpha|Fcmap|Fbytes)) != Fbytes
+	|| dst->data == mask->data
+	|| par->op != SoverD)
+		return 0;
+
+	m8 = (uvlong)0x00FF00FF<<32 | 0x00FF00FF;
+	h8 = (uvlong)0x00800080<<32 | 0x00800080;
+
+	/* the source pixel in destination format, in memory order */
+	v = par->sdval;
+	sb.b[0] = v;
+	sb.b[1] = v>>8;
+	sb.b[2] = v>>16;
+	sb.b[3] = v>>24;
+	v = sb.l;
+	s8 = ((uvlong)v | (uvlong)v<<24) & m8;
+
+	mp = byteaddr(mask, par->mr.min);
+	maskwid = mask->width*sizeof(ulong);
+	wp = byteaddr(dst, par->r.min);
+	dstwid = dst->width*sizeof(ulong);
+	dx = Dx(par->r);
+	dy = Dy(par->r);
+
+	for(y = 0; y < dy; y++, mp += maskwid, wp += dstwid){
+		wl = (ulong*)wp;
+		ewl = wl + dx;
+		m = mp;
+		while(wl < ewl){
+			if((ma = *m) == 0){		/* clear: leave the pixel alone */
+				wl++;
+				m++;
+				continue;
+			}
+			if(ma == 255){			/* opaque, and usually a run */
+				p0 = wl;
+				do{
+					wl++;
+					m++;
+				}while(wl < ewl && *m == 255);
+				memsetl(p0, v, wl-p0);
+				continue;
+			}
+			/*
+			 * ma + (255-ma) is exactly 255, so each lane holds at
+			 * most 255*255+128 and cannot carry into its neighbour.
+			 */
+			d8 = ((uvlong)*wl | (uvlong)*wl<<24) & m8;
+			q = ma*s8 + (255-ma)*d8 + h8;
+			q = ((q + ((q>>8)&m8))>>8) & m8;
+			*wl = q | q>>24;
+			wl++;
+			m++;
+		}
+	}
+	return 1;
 }
 
 /*
