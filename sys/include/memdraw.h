@@ -144,14 +144,16 @@ extern void	memfillpoly(Memimage*, Point*, int, int, Memimage*, Point, int, int)
 extern void	_memfillpolysc(Memimage*, Point*, int, int, Memimage*, Point, int, int, int);
 extern int	_memfillpolyaa(Memimage*, Point*, int*, int, int, Memimage*, Point, int, int);
 extern int	_memstrokeaa(Memimage*, Point*, int, int, int, int, Memimage*, Point, Rectangle, int);
+extern int	_memaasides(int);
+extern void	_memaawind(Point*, int, int);
 extern void	memimagedraw(Memimage*, Rectangle, Memimage*, Point, Memimage*, Point, int);
 extern int	hwdraw(Memdrawparam*);
 extern int	_memfastblend;
 extern void	memimageline(Memimage*, Point, Point, int, int, int, Memimage*, Point, int, int);
 extern void	_memimageline(Memimage*, Point, Point, int, int, int, Memimage*, Point, Rectangle, int, int);
 extern Point	memimagestring(Memimage*, Point, Memimage*, Point, Memsubfont*, char*);
-extern void	memellipse(Memimage*, Point, int, int, int, Memimage*, Point, int);
-extern void	memarc(Memimage*, Point, int, int, int, Memimage*, Point, int, int, int);
+extern void	memellipse(Memimage*, Point, int, int, int, Memimage*, Point, int, int);
+extern void	memarc(Memimage*, Point, int, int, int, Memimage*, Point, int, int, int, int);
 extern Rectangle	memlinebbox(Point, Point, int, int, int);
 extern int	memlineendsize(int);
 extern void	memaffinewarp(Memimage*, Point, Rectangle, Memimage*, Point, Memimage*, Point, Warp*, int, int);

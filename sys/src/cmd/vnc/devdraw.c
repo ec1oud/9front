@@ -1628,9 +1628,9 @@ drawmesg(Client *client, void *av, int n)
 			if(ox & (1<<31)){
 				if((ox & (1<<30)) == 0)
 					ox &= ~(1<<31);
-				memarc(dst, p, e0, e1, c, src, sp, ox, oy, op);
+				memarc(dst, p, e0, e1, c, src, sp, ox, oy, 0, op);
 			}else
-				memellipse(dst, p, e0, e1, c, src, sp, op);
+				memellipse(dst, p, e0, e1, c, src, sp, 0, op);
 			dstflush(dstid, dst, Rect(p.x-e0-j, p.y-e1-j, p.x+e0+j+1, p.y+e1+j+1));
 			continue;
 

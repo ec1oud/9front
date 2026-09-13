@@ -30,9 +30,10 @@ Point corners[] = {
  * wedge to make a mask through which to copy src to dst.
  */
 void
-memarc(Memimage *dst, Point c, int a, int b, int t, Memimage *src, Point sp, int alpha, int phi, int op)
+memarc(Memimage *dst, Point c, int a, int b, int t, Memimage *src, Point sp, int alpha, int phi, int aa, int op)
 {
 	int i, w, beta, tmp, c1, c2, m, m1;
+	ulong chan;
 	Rectangle rect;
 	Point p,	bnd[8];
 	Memimage *wedge, *figure, *mask;
@@ -40,7 +41,7 @@ memarc(Memimage *dst, Point c, int a, int b, int t, Memimage *src, Point sp, int
 	if(phi == 0)
 		return;
 	if(phi <= -360 || phi >= 360){
-		memellipse(dst, c, a, b, t, src, sp, op);
+		memellipse(dst, c, a, b, t, src, sp, aa, op);
 		return;
 	}
 	alpha %= 360;
@@ -92,19 +93,30 @@ memarc(Memimage *dst, Point c, int a, int b, int t, Memimage *src, Point sp, int
 	icossin(beta, &p.x, &p.y);
 	bnd[i++] = mulpt(p, m1);
 
+	/*
+	 * Antialiased, the wedge, the ring and their intersection are
+	 * coverage rather than bits: S onto a greyscale image multiplies,
+	 * so the intersection below stays an intersection, and the final
+	 * draw goes through a GREY8 mask, which is the antialiased font
+	 * path.  They are eight times the size, so only up to a point.
+	 */
+	chan = GREY1;
+	if(aa && a <= 512 && b <= 512 && t <= 512)
+		chan = GREY8;
+
 	figure = nil;
 	mask = nil;
-	wedge = allocmemimage(rect, GREY1);
+	wedge = allocmemimage(rect, chan);
 	if(wedge == nil)
 		goto Return;
 	memfillcolor(wedge, DTransparent);
-	memfillpoly(wedge, bnd, i, ~0, memopaque, ZP, 0, S);
-	figure = allocmemimage(rect, GREY1);
+	memfillpoly(wedge, bnd, i, ~0, memopaque, ZP, chan == GREY8, S);
+	figure = allocmemimage(rect, chan);
 	if(figure == nil)
 		goto Return;
 	memfillcolor(figure, DTransparent);
-	memellipse(figure, ZP, a, b, t, memopaque, ZP, S);
-	mask = allocmemimage(rect, GREY1);
+	memellipse(figure, ZP, a, b, t, memopaque, ZP, chan == GREY8, S);
+	mask = allocmemimage(rect, chan);
 	if(mask == nil)
 		goto Return;
 	memfillcolor(mask, DTransparent);

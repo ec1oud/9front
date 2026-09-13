@@ -22,7 +22,7 @@ membrush(int radius)
 		brush = allocmemimage(Rect(0, 0, 2*radius+1, 2*radius+1), memopaque->chan);
 		if(brush != nil){
 			memfillcolor(brush, DTransparent);	/* zeros */
-			memellipse(brush, Pt(radius, radius), radius, radius, -1, memopaque, Pt(radius, radius), S);
+			memellipse(brush, Pt(radius, radius), radius, radius, -1, memopaque, Pt(radius, radius), 0, S);
 		}
 		brushradius = radius;
 	}
@@ -86,8 +86,8 @@ arrowend(Point tip, Point *pp, int end, int sin, int cos, int radius)
  * would bead darkly at every joint -- which on a flattened bezier is
  * every few pixels.
  */
-static int
-discsides(int radius)
+int
+_memaasides(int radius)
 {
 	static int tab[] = {
 		1, 8,  3, 12,  8, 24,  20, 36,
@@ -112,7 +112,7 @@ discpoly(Point *pp, Point c, int radius)
 {
 	int i, k, step, ic, is;
 
-	k = discsides(radius);
+	k = _memaasides(radius);
 	step = 360/k;
 	for(i = 0; i < k; i++){
 		icossin(i*step, &ic, &is);
@@ -123,13 +123,13 @@ discpoly(Point *pp, Point c, int radius)
 }
 
 /*
- * The union is only a union if the contours wind the same way; one
- * wound the other way subtracts, and punches a hole at a joint.  The
- * quads are consistent by construction, arrowends are not obviously
- * so, and this costs nothing next to filling the thing.
+ * Wind a contour the way dir says.  A union is only a union if its
+ * contours agree; one wound the other way subtracts, and punches a
+ * hole at a joint -- or, for an ellipse, is exactly how the hole in
+ * the middle of a stroked one is asked for.
  */
-static void
-orientpoly(Point *v, int n)
+void
+_memaawind(Point *v, int n, int dir)
 {
 	vlong a;
 	Point t;
@@ -139,7 +139,7 @@ orientpoly(Point *v, int n)
 	for(i = 0, j = n-1; i < n; j = i++)
 		a += (vlong)(v[j].x - v[0].x)*(v[i].y - v[0].y)
 		   - (vlong)(v[i].x - v[0].x)*(v[j].y - v[0].y);
-	if(a >= 0)
+	if(a == 0 || (a > 0) == (dir > 0))
 		return;
 	for(i = 0, j = n-1; i < j; i++, j--){
 		t = v[i];
@@ -165,7 +165,7 @@ _memstrokeaa(Memimage *dst, Point *vert, int nvert, int end0, int end1, int radi
 
 	if(nvert < 2 || radius < 0 || radius > 4096)
 		return 0;
-	k = discsides(radius);
+	k = _memaasides(radius);
 	n = 4*(nvert-1) + k*nvert + 16;
 	pts = malloc(n*sizeof(Point));
 	cont = malloc((2*nvert + 4)*sizeof(int));
@@ -239,7 +239,7 @@ _memstrokeaa(Memimage *dst, Point *vert, int nvert, int end0, int end1, int radi
 	if((end0 & 0x1F) == Endarrow){
 		quad0[0] = a0[0];
 		quad0[1] = a0[4];
-		orientpoly(a0, 5);
+		_memaawind(a0, 5, 1);
 		memmove(pp, a0, 5*sizeof(Point));
 		cont[ncont++] = 5;
 		pp += 5;
@@ -247,31 +247,31 @@ _memstrokeaa(Memimage *dst, Point *vert, int nvert, int end0, int end1, int radi
 	if((end1 & 0x1F) == Endarrow){
 		quad1[2] = a1[0];
 		quad1[3] = a1[4];
-		orientpoly(a1, 5);
+		_memaawind(a1, 5, 1);
 		memmove(pp, a1, 5*sizeof(Point));
 		cont[ncont++] = 5;
 		pp += 5;
 	}
 	/* after any arrowhead has moved their corners */
 	for(i = 0, quad0 = pts; i < nseg; i++, quad0 += 4)
-		orientpoly(quad0, 4);
+		_memaawind(quad0, 4, 1);
 
 	/* round caps, and a joint is a round cap in the middle */
 	if((end0 & 0x1F) == Enddisc){
 		n = discpoly(pp, pixcentre(vert[0]), radius);
-		orientpoly(pp, n);
+		_memaawind(pp, n, 1);
 		cont[ncont++] = n;
 		pp += n;
 	}
 	if((end1 & 0x1F) == Enddisc){
 		n = discpoly(pp, pixcentre(vert[nvert-1]), radius);
-		orientpoly(pp, n);
+		_memaawind(pp, n, 1);
 		cont[ncont++] = n;
 		pp += n;
 	}
 	for(i = 1; i < nvert-1; i++){
 		n = discpoly(pp, pixcentre(vert[i]), radius);
-		orientpoly(pp, n);
+		_memaawind(pp, n, 1);
 		cont[ncont++] = n;
 		pp += n;
 	}

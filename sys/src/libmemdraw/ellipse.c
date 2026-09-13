@@ -104,8 +104,69 @@ step(State *s)
 	return s->x;	  
 }
 
+/*
+ * Antialiasing.  The midpoint walker below has no sub-pixel state and
+ * cannot be made to produce coverage, but an ellipse does not need a
+ * rasteriser of its own: a regular polygon through it is one already.
+ * Filled, that is one contour; stroked, it is the outer one and the
+ * inner one wound the other way, which a non-zero winding rule turns
+ * into the ring between them.
+ *
+ * Semiaxes are carried in half-pixels so that the half a pixel the
+ * aliased code covers beyond a and b is not lost.  icossin's points
+ * are ICOSSCALE long, so a*ic/2 is a*cos in the fixed point the
+ * polygon filler is being given.
+ */
+static int
+ellipsepoly(Point *pp, Point c, int a, int b, int k, int dir)
+{
+	int i, step, ic, is;
+
+	step = 360/k;
+	for(i = 0; i < k; i++){
+		icossin(i*step, &ic, &is);
+		pp[i].x = c.x + a*ic/2;
+		pp[i].y = c.y + b*is/2;
+	}
+	_memaawind(pp, k, dir);
+	return k;
+}
+
+static int
+ellipseaa(Memimage *dst, Point c, int a, int b, int t, Memimage *src, Point sp, int op)
+{
+	Point *pts, cfix;
+	int cont[2], ncont, k, ao, bo, ai, bi, ok;
+
+	if(a > 512 || b > 512 || t > 512)
+		return 0;
+	if(t < 0){
+		ao = 2*a+1;
+		bo = 2*b+1;
+		ai = bi = 0;
+	}else{
+		ao = 2*(a+t)+1;
+		bo = 2*(b+t)+1;
+		ai = 2*(a-t)-1;
+		bi = 2*(b-t)-1;
+	}
+	k = _memaasides(ao > bo? ao/2: bo/2);
+	if((pts = malloc(2*k*sizeof(Point))) == nil)
+		return 0;
+	cfix.x = ICOSSCALE*c.x + ICOSSCALE/2;
+	cfix.y = ICOSSCALE*c.y + ICOSSCALE/2;
+	ncont = 0;
+	cont[ncont++] = ellipsepoly(pts, cfix, ao, bo, k, 1);
+	if(ai > 0 && bi > 0)
+		cont[ncont++] = ellipsepoly(pts+k, cfix, ai, bi, k, -1);
+	ok = _memfillpolyaa(dst, pts, cont, ncont, ~0, src,
+		mulpt(sp, ICOSSCALE), 10, op);
+	free(pts);
+	return ok;
+}
+
 void
-memellipse(Memimage *dst, Point c, int a, int b, int t, Memimage *src, Point sp, int op)
+memellipse(Memimage *dst, Point c, int a, int b, int t, Memimage *src, Point sp, int aa, int op)
 {
 	State in, out;
 	int y, inb, inx, outx, u;
@@ -115,6 +176,8 @@ memellipse(Memimage *dst, Point c, int a, int b, int t, Memimage *src, Point sp,
 		a = -a;
 	if(b < 0)
 		b = -b;
+	if(aa && ellipseaa(dst, c, a, b, t, src, sp, op))
+		return;
 	p.dst = dst;
 	p.src = src;
 	p.c = c;
@@ -178,7 +241,7 @@ bellipse(int y, State *s, Param *p)
 	if(p->disc == nil)
 		return;
 	memfillcolor(p->disc, DTransparent);
-	memellipse(p->disc, ZP, t, t, -1, memopaque, ZP, p->op);
+	memellipse(p->disc, ZP, t, t, -1, memopaque, ZP, 0, p->op);
 	oy = y;
 	ox = 0;
 	nx = x = step(s);

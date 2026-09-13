@@ -35,7 +35,7 @@ main(int argc, char **argv)
 	del = t1-t0;
 	t0 = nsec();
 	for(i=0; i<n; i++)
-		memarc(x, c, a, b, thick, memblack, sp, alpha, phi, SoverD);
+		memarc(x, c, a, b, thick, memblack, sp, alpha, phi, 0, SoverD);
 	t1 = nsec();
 	print("%lld %lld\n", t1-t0-del, del);
 }
