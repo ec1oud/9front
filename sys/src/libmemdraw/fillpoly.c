@@ -95,8 +95,28 @@ fillpoint(Memimage *dst, int x, int y, Memimage *src, Point p, int op)
 }
 
 void
-memfillpoly(Memimage *dst, Point *vert, int nvert, int w, Memimage *src, Point sp, int op)
+memfillpoly(Memimage *dst, Point *vert, int nvert, int w, Memimage *src, Point sp, int aa, int op)
 {
+	Point *v, s;
+	int i;
+
+	if(aa && nvert > 0){
+		/*
+		 * The engine is happier at the fixed point a line uses:
+		 * at memfillpoly's own the coverage of an edge pixel could
+		 * only come out 0, a half or 1.
+		 */
+		v = malloc(nvert*sizeof(Point));
+		if(v != nil){
+			for(i = 0; i < nvert; i++)
+				v[i] = mulpt(vert[i], ICOSSCALE);
+			s = mulpt(sp, ICOSSCALE);
+			i = _memfillpolyaa(dst, v, &nvert, 1, w, src, s, 10, op);
+			free(v);
+			if(i)
+				return;
+		}
+	}
 	_memfillpolysc(dst, vert, nvert, w, src, sp, 0, 0, op);
 }
 

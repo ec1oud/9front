@@ -79,6 +79,216 @@ arrowend(Point tip, Point *pp, int end, int sin, int cos, int radius)
 }
 
 /*
+ * Antialiasing.  Every quad, joint and cap of a stroke goes into one
+ * set of contours, all wound the same way, so that filling them once
+ * with a non-zero winding rule gives their union.  Drawn one at a time
+ * they would each blend against what the last one left, and the stroke
+ * would bead darkly at every joint -- which on a flattened bezier is
+ * every few pixels.
+ */
+static int
+discsides(int radius)
+{
+	static int tab[] = {
+		1, 8,  3, 12,  8, 24,  20, 36,
+		50, 60,  100, 90,  250, 180,
+	};
+	int i;
+
+	for(i = 0; i < nelem(tab); i += 2)
+		if(radius <= tab[i])
+			return tab[i+1];
+	return 360;
+}
+
+/*
+ * A regular polygon through the disc of radius (2*radius+1)/2 about c,
+ * which is the half-width the quads use, so cap and shaft meet exactly.
+ * icossin's points are ICOSSCALE long, so the scaling is the same
+ * expression the quads use for their perpendicular offset.
+ */
+static int
+discpoly(Point *pp, Point c, int radius)
+{
+	int i, k, step, ic, is;
+
+	k = discsides(radius);
+	step = 360/k;
+	for(i = 0; i < k; i++){
+		icossin(i*step, &ic, &is);
+		pp[i].x = c.x + ic*(2*radius+1)/2;
+		pp[i].y = c.y + is*(2*radius+1)/2;
+	}
+	return k;
+}
+
+/*
+ * The union is only a union if the contours wind the same way; one
+ * wound the other way subtracts, and punches a hole at a joint.  The
+ * quads are consistent by construction, arrowends are not obviously
+ * so, and this costs nothing next to filling the thing.
+ */
+static void
+orientpoly(Point *v, int n)
+{
+	vlong a;
+	Point t;
+	int i, j;
+
+	a = 0;
+	for(i = 0, j = n-1; i < n; j = i++)
+		a += (vlong)(v[j].x - v[0].x)*(v[i].y - v[0].y)
+		   - (vlong)(v[i].x - v[0].x)*(v[j].y - v[0].y);
+	if(a >= 0)
+		return;
+	for(i = 0, j = n-1; i < j; i++, j--){
+		t = v[i];
+		v[i] = v[j];
+		v[j] = t;
+	}
+}
+
+static Point
+pixcentre(Point p)
+{
+	p.x = ICOSSCALE*p.x + ICOSSCALE/2;
+	p.y = ICOSSCALE*p.y + ICOSSCALE/2;
+	return p;
+}
+
+int
+_memstrokeaa(Memimage *dst, Point *vert, int nvert, int end0, int end1, int radius, Memimage *src, Point sp, Rectangle clipr, int op)
+{
+	Point *pts, *pp, *quad0, *quad1, q, d, a0[5], a1[5];
+	Rectangle oclipr;
+	int *cont, ncont, i, n, k, cos, sin, dx, dy, ok, nseg;
+
+	if(nvert < 2 || radius < 0 || radius > 4096)
+		return 0;
+	k = discsides(radius);
+	n = 4*(nvert-1) + k*nvert + 16;
+	pts = malloc(n*sizeof(Point));
+	cont = malloc((2*nvert + 4)*sizeof(int));
+	if(pts == nil || cont == nil){
+		free(pts);
+		free(cont);
+		return 0;
+	}
+
+	/* the caps first: an arrowhead decides where its segment's quad ends */
+	memset(a0, 0, sizeof a0);
+	memset(a1, 0, sizeof a1);
+	if((end0 & 0x1F) == Endarrow){
+		icossin2(vert[1].x-vert[0].x, vert[1].y-vert[0].y, &cos, &sin);
+		q = pixcentre(vert[0]);
+		q.x -= cos/2;
+		q.y -= sin/2;
+		arrowend(q, a0, end0, -sin, -cos, radius);
+	}
+	if((end1 & 0x1F) == Endarrow){
+		icossin2(vert[nvert-1].x-vert[nvert-2].x, vert[nvert-1].y-vert[nvert-2].y, &cos, &sin);
+		q = pixcentre(vert[nvert-1]);
+		q.x += cos/2;
+		q.y += sin/2;
+		arrowend(q, a1, end1, sin, cos, radius);
+	}
+
+	pp = pts;
+	ncont = 0;
+	nseg = 0;
+	quad0 = nil;
+	quad1 = nil;
+	for(i = 1; i < nvert; i++){
+		if(eqpt(vert[i-1], vert[i]))
+			continue;
+		icossin2(vert[i].x-vert[i-1].x, vert[i].y-vert[i-1].y, &cos, &sin);
+		dx = (sin*(2*radius+1))/2;
+		dy = (cos*(2*radius+1))/2;
+		q = pixcentre(vert[i-1]);
+		q.x -= cos/2;
+		q.y -= sin/2;
+		pp[0].x = q.x-dx;
+		pp[0].y = q.y+dy;
+		pp[1].x = q.x+dx;
+		pp[1].y = q.y-dy;
+		q = pixcentre(vert[i]);
+		q.x += cos/2;
+		q.y += sin/2;
+		pp[2].x = q.x+dx;
+		pp[2].y = q.y-dy;
+		pp[3].x = q.x-dx;
+		pp[3].y = q.y+dy;
+		if(quad0 == nil)
+			quad0 = pp;
+		quad1 = pp;
+		cont[ncont++] = 4;
+		pp += 4;
+		nseg++;
+	}
+	if(nseg == 0){
+		free(pts);
+		free(cont);
+		return 0;
+	}
+
+	/*
+	 * An arrowhead's tip is the end of the line, so the shaft has to
+	 * stop short of it: its corners become the arrow's two shaft
+	 * points, exactly as the aliased code does with pp[1] = pp[4].
+	 */
+	if((end0 & 0x1F) == Endarrow){
+		quad0[0] = a0[0];
+		quad0[1] = a0[4];
+		orientpoly(a0, 5);
+		memmove(pp, a0, 5*sizeof(Point));
+		cont[ncont++] = 5;
+		pp += 5;
+	}
+	if((end1 & 0x1F) == Endarrow){
+		quad1[2] = a1[0];
+		quad1[3] = a1[4];
+		orientpoly(a1, 5);
+		memmove(pp, a1, 5*sizeof(Point));
+		cont[ncont++] = 5;
+		pp += 5;
+	}
+	/* after any arrowhead has moved their corners */
+	for(i = 0, quad0 = pts; i < nseg; i++, quad0 += 4)
+		orientpoly(quad0, 4);
+
+	/* round caps, and a joint is a round cap in the middle */
+	if((end0 & 0x1F) == Enddisc){
+		n = discpoly(pp, pixcentre(vert[0]), radius);
+		orientpoly(pp, n);
+		cont[ncont++] = n;
+		pp += n;
+	}
+	if((end1 & 0x1F) == Enddisc){
+		n = discpoly(pp, pixcentre(vert[nvert-1]), radius);
+		orientpoly(pp, n);
+		cont[ncont++] = n;
+		pp += n;
+	}
+	for(i = 1; i < nvert-1; i++){
+		n = discpoly(pp, pixcentre(vert[i]), radius);
+		orientpoly(pp, n);
+		cont[ncont++] = n;
+		pp += n;
+	}
+
+	d = subpt(sp, vert[0]);
+	oclipr = dst->clipr;
+	dst->clipr = clipr;
+	ok = _memfillpolyaa(dst, pts, cont, ncont, ~0, src,
+		addpt(pts[0], mulpt(d, ICOSSCALE)), 10, op);
+	dst->clipr = oclipr;
+
+	free(pts);
+	free(cont);
+	return ok;
+}
+
+/*
  * NOTE: Clipping is a little peculiar.  We can't use Sutherland-Cohen
  * clipping because lines are wide.  But this is probably just fine:
  * we do all math with the original p0 and p1, but clip when deciding
@@ -87,12 +297,12 @@ arrowend(Point tip, Point *pp, int end, int sin, int cos, int radius)
  * of pixels regardless of the dicing.
  */
 void
-_memimageline(Memimage *dst, Point p0, Point p1, int end0, int end1, int radius, Memimage *src, Point sp, Rectangle clipr, int op)
+_memimageline(Memimage *dst, Point p0, Point p1, int end0, int end1, int radius, Memimage *src, Point sp, Rectangle clipr, int aa, int op)
 {
 	int hor;
 	int sin, cos, dx, dy, t;
 	Rectangle oclipr, r;
-	Point q, pts[10], *pp, d;
+	Point q, pts[10], *pp, d, v[2];
 
 	if(radius < 0)
 		return;
@@ -105,6 +315,12 @@ _memimageline(Memimage *dst, Point p0, Point p1, int end0, int end1, int radius,
 		return;
 	if((src->flags&Frepl)==0 && rectclip(&clipr, rectsubpt(src->r, d))==0)
 		return;
+	if(aa){
+		v[0] = p0;
+		v[1] = p1;
+		if(_memstrokeaa(dst, v, 2, end0, end1, radius, src, sp, clipr, op))
+			return;
+	}
 	hor = (abs(p1.x-p0.x) > abs(p1.y-p0.y));
 	if((hor && p0.x>p1.x) || (!hor && p0.y>p1.y)){
 		q = p0;
@@ -222,9 +438,9 @@ _memimageline(Memimage *dst, Point p0, Point p1, int end0, int end1, int radius,
 }
 
 void
-memimageline(Memimage *dst, Point p0, Point p1, int end0, int end1, int radius, Memimage *src, Point sp, int op)
+memimageline(Memimage *dst, Point p0, Point p1, int end0, int end1, int radius, Memimage *src, Point sp, int aa, int op)
 {
-	_memimageline(dst, p0, p1, end0, end1, radius, src, sp, dst->clipr, op);
+	_memimageline(dst, p0, p1, end0, end1, radius, src, sp, dst->clipr, aa, op);
 }
 
 /*
@@ -277,7 +493,11 @@ memlinebbox(Point p0, Point p1, int end0, int end1, int radius)
 	r.max.x = -10000000;
 	r.max.y = -10000000;
 	extra = lmax(memlineendsize(end0), memlineendsize(end1));
-	r1 = insetrect(canonrect(Rpt(p0, p1)), -(radius+extra));
+	/*
+	 * One more than the geometry needs: the ends reach half a pixel
+	 * past p0 and p1, and antialiasing spills a pixel further.
+	 */
+	r1 = insetrect(canonrect(Rpt(p0, p1)), -(radius+extra+1));
 	addbbox(&r, r1.min);
 	addbbox(&r, r1.max);
 	return r;

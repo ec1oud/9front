@@ -98,7 +98,7 @@ memarc(Memimage *dst, Point c, int a, int b, int t, Memimage *src, Point sp, int
 	if(wedge == nil)
 		goto Return;
 	memfillcolor(wedge, DTransparent);
-	memfillpoly(wedge, bnd, i, ~0, memopaque, ZP, S);
+	memfillpoly(wedge, bnd, i, ~0, memopaque, ZP, 0, S);
 	figure = allocmemimage(rect, GREY1);
 	if(figure == nil)
 		goto Return;

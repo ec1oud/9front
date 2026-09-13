@@ -15,6 +15,7 @@ struct Lline
 	Point			sp;
 	Memlayer		*dstlayer;
 	Memimage	*src;
+	int			aa;
 	int			op;
 };
 
@@ -22,7 +23,7 @@ static void llineop(Memimage*, Rectangle, Rectangle, void*, int);
 
 static
 void
-_memline(Memimage *dst, Point p0, Point p1, int end0, int end1, int radius, Memimage *src, Point sp, Rectangle clipr, int op)
+_memline(Memimage *dst, Point p0, Point p1, int end0, int end1, int radius, Memimage *src, Point sp, Rectangle clipr, int aa, int op)
 {
 	Rectangle r;
 	struct Lline ll;
@@ -39,7 +40,7 @@ _memline(Memimage *dst, Point p0, Point p1, int end0, int end1, int radius, Memi
    Top:
 	dl = dst->layer;
 	if(dl == nil){
-		_memimageline(dst, p0, p1, end0, end1, radius, src, sp, clipr, op);
+		_memimageline(dst, p0, p1, end0, end1, radius, src, sp, clipr, aa, op);
 		return;
 	}
 	if(!srcclipped){
@@ -82,6 +83,7 @@ _memline(Memimage *dst, Point p0, Point p1, int end0, int end1, int radius, Memi
 	ll.src = src;
 	ll.radius = radius;
 	ll.delta = dl->delta;
+	ll.aa = aa;
 	ll.op = op;
 	_memlayerop(llineop, dst, r, r, &ll);
 }
@@ -107,11 +109,11 @@ llineop(Memimage *dst, Rectangle screenr, Rectangle clipr, void *etc, int insave
 		p0 = ll->p0;
 		p1 = ll->p1;
 	}
-	_memline(dst, p0, p1, ll->end0, ll->end1, ll->radius, ll->src, ll->sp, clipr, ll->op);
+	_memline(dst, p0, p1, ll->end0, ll->end1, ll->radius, ll->src, ll->sp, clipr, ll->aa, ll->op);
 }
 
 void
-memline(Memimage *dst, Point p0, Point p1, int end0, int end1, int radius, Memimage *src, Point sp, int op)
+memline(Memimage *dst, Point p0, Point p1, int end0, int end1, int radius, Memimage *src, Point sp, int aa, int op)
 {
-	_memline(dst, p0, p1, end0, end1, radius, src, sp, dst->clipr, op);
+	_memline(dst, p0, p1, end0, end1, radius, src, sp, dst->clipr, aa, op);
 }

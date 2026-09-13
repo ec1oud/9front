@@ -1709,7 +1709,7 @@ drawmesg(Client *client, void *av, int n)
 			src = drawimage(client, a+33);
 			drawpoint(&sp, a+37);
 			op = drawclientop(client);
-			memline(dst, p, q, e0, e1, j, src, sp, op);
+			memline(dst, p, q, e0, e1, j, src, sp, 0, op);
 			/* avoid memlinebbox if possible */
 			if(dstid==0 || dst->layer!=nil){
 				/* BUG: this is terribly inefficient: update maximal containing rect*/
@@ -1894,9 +1894,9 @@ drawmesg(Client *client, void *av, int n)
 				dstflush(dstid, dst, Rect(p.x-esize, p.y-esize, p.x+esize+1, p.y+esize+1));
 			op = drawclientop(client);
 			if(*a == 'p')
-				mempoly(dst, pp, ni, e0, e1, j, src, sp, op);
+				mempoly(dst, pp, ni, e0, e1, j, src, sp, 0, op);
 			else
-				memfillpoly(dst, pp, ni, e0, src, sp, op);
+				memfillpoly(dst, pp, ni, e0, src, sp, 0, op);
 			free(pp);
 			m = u-a;
 			continue;
