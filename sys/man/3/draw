@@ -6,6 +6,7 @@ draw \- screen graphics
 .B bind -a #i /dev
 
 .B /dev/draw/new
+.B /dev/draw/ctl
 
 .BI /dev/draw/ n /ctl
 .BI /dev/draw/ n /data
@@ -93,6 +94,29 @@ The current image may be set by writing a
 binary image id to the
 .B ctl
 file.
+.PP
+Reading
+.B /dev/draw/ctl
+yields one line for each system-wide setting; at present only
+.BR "antialias on" ,
+or
+.BR off .
+Writing such a line changes it.
+Antialiasing applies to the geometric primitives
+.RB ( L ,
+.BR p ,
+.BR P ,
+.B e
+and
+.BR E );
+it is read afresh for each of them, so changing it affects
+programs that are already running.
+A program that needs pixel-exact geometry asks for it per operation
+with the
+.B Aliased
+bit of the
+.B O
+message, rather than by changing this.
 .PP
 A process can write messages to 
 .B data
@@ -535,6 +559,17 @@ Set the compositing operator to
 for the next draw operation.
 (The default is
 .BR SoverD ).
+Setting the
+.B Aliased
+bit as well asks for the geometric primitives
+.RB ( L ,
+.BR p ,
+.BR P ,
+.B e
+and
+.BR E )
+to be drawn without antialiasing;
+it does not reach the compositing itself.
 .HP
 .B p
 .IR dstid [4]

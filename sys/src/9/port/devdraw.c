@@ -17,6 +17,7 @@ enum
 	Qtopdir		= 0,
 	Qnew,
 	Qwinname,
+	Qdrawctl,
 	Q3rd,
 	Q2nd,
 	Qcolormap,
@@ -59,6 +60,7 @@ struct Draw
 	DName*		name;
 	int		vers;
 	int		softscreen;
+	int		antialias;
 };
 
 struct Client
@@ -266,6 +268,13 @@ drawgen(Chan *c, char*, Dirtab*, int, int s, Dir *dp)
 			devdir(c, q, "new", 0, eve, 0666, dp);
 			return 1;
 		}
+		if(s == 1){
+	case Qdrawctl:
+			mkqid(&q, Qdrawctl, 0, QTFILE);
+			devdir(c, q, "ctl", 0, eve, 0664, dp);
+			return 1;
+		}
+		s--;
 		if(s <= sdraw.nclient){
 			cl = sdraw.client[s-1];
 			if(cl == nil)
@@ -788,14 +797,49 @@ drawnewclient(void)
 	return cl;
 }
 
+/*
+ * The compositing operator doubles as the place to ask for aliased
+ * drawing: Drawop runs to 11, so the top bits of the byte are free.
+ * Nobody but a program that wants pixel-exact geometry sets it, which
+ * is why it is an opt-out and not an opt-in.
+ *
+ * The bit must not reach memimagedraw, which silently draws nothing
+ * for an operator it does not know.
+ */
 static int
-drawclientop(Client *cl)
+drawclientop(Client *cl, int *aa)
 {
 	int op;
 
 	op = cl->op;
 	cl->op = SoverD;
-	return op;
+	if(aa != nil)
+		*aa = sdraw.antialias && (op & Aliased) == 0;
+	return op & ~Aliased;
+}
+
+static long
+drawctlwrite(void *a, long n)
+{
+	char buf[64], *f[3];
+	int on;
+
+	if(n <= 0 || n >= sizeof buf)
+		error(Ebadarg);
+	memmove(buf, a, n);
+	buf[n] = 0;
+	if(tokenize(buf, f, nelem(f)) != 2 || strcmp(f[0], "antialias") != 0)
+		error(Ebadarg);
+	if(strcmp(f[1], "on") == 0)
+		on = 1;
+	else if(strcmp(f[1], "off") == 0)
+		on = 0;
+	else
+		error(Ebadarg);
+	dlock();
+	sdraw.antialias = on;
+	dunlock();
+	return n;
 }
 
 Client*
@@ -1029,6 +1073,9 @@ drawopen(Chan *c, int omode)
 	case Qwinname:
 		break;
 
+	case Qdrawctl:
+		break;
+
 	case Qnew:
 		break;
 
@@ -1136,6 +1183,10 @@ drawread(Chan *c, void *a, long n, vlong off)
 		return devdirread(c, a, n, 0, 0, drawgen);
 	if(QID(c->qid) == Qwinname)
 		return readstr(off, a, n, screenname);
+	if(QID(c->qid) == Qdrawctl){
+		snprint(buf, sizeof buf, "antialias %s\n", sdraw.antialias? "on": "off");
+		return readstr(off, a, n, buf);
+	}
 
 	cl = drawclient(c);
 	dlock();
@@ -1257,6 +1308,8 @@ drawwrite(Chan *c, void *a, long n, vlong)
 
 	if(c->qid.type & QTDIR)
 		error(Eisdir);
+	if(QID(c->qid) == Qdrawctl)
+		return drawctlwrite(a, n);
 	cl = drawclient(c);
 	dlock();
 	if(waserror()){
@@ -1408,7 +1461,7 @@ printmesg(char *fmt, uchar *a, int plsprnt)
 void
 drawmesg(Client *client, void *av, int n)
 {
-	int c, repl, m, y, dstid, scrnid, ni, ci, j, nw, e0, e1, op, ox, oy, oesize, esize, doflush;
+	int c, repl, m, y, dstid, scrnid, ni, ci, j, nw, e0, e1, op, aa, ox, oy, oesize, esize, doflush;
 	uchar *u, *a, refresh;
 	char *fmt;
 	ulong value, chan;
@@ -1568,7 +1621,7 @@ drawmesg(Client *client, void *av, int n)
 			drawrectangle(&r, a+13);
 			drawpoint(&p, a+29);
 			drawpoint(&q, a+37);
-			op = drawclientop(client);
+			op = drawclientop(client, nil);
 			memdraw(dst, r, src, p, mask, q, op);
 			dstflush(dstid, dst, r);
 			continue;
@@ -1605,15 +1658,15 @@ drawmesg(Client *client, void *av, int n)
 				c = -1;
 			ox = BGLONG(a+37);
 			oy = BGLONG(a+41);
-			op = drawclientop(client);
+			op = drawclientop(client, &aa);
 			/* high bit indicates arc angles are present */
 			if(ox & (1<<31)){
 				if((ox & (1<<30)) == 0)
 					ox &= ~(1<<31);
-				memarc(dst, p, e0, e1, c, src, sp, ox, oy, 0, op);
+				memarc(dst, p, e0, e1, c, src, sp, ox, oy, aa, op);
 			}else
-				memellipse(dst, p, e0, e1, c, src, sp, 0, op);
-			dstflush(dstid, dst, Rect(p.x-e0-j, p.y-e1-j, p.x+e0+j+1, p.y+e1+j+1));
+				memellipse(dst, p, e0, e1, c, src, sp, aa, op);
+			dstflush(dstid, dst, Rect(p.x-e0-j-aa, p.y-e1-j-aa, p.x+e0+j+aa+1, p.y+e1+j+aa+1));
 			continue;
 
 		/* free: 'f' id[4] */
@@ -1708,8 +1761,8 @@ drawmesg(Client *client, void *av, int n)
 				error("negative line width");
 			src = drawimage(client, a+33);
 			drawpoint(&sp, a+37);
-			op = drawclientop(client);
-			memline(dst, p, q, e0, e1, j, src, sp, 0, op);
+			op = drawclientop(client, &aa);
+			memline(dst, p, q, e0, e1, j, src, sp, aa, op);
 			/* avoid memlinebbox if possible */
 			if(dstid==0 || dst->layer!=nil){
 				/* BUG: this is terribly inefficient: update maximal containing rect*/
@@ -1852,6 +1905,7 @@ drawmesg(Client *client, void *av, int n)
 			pp = malloc(ni*sizeof(Point));
 			if(pp == nil)
 				error(Enomem);
+			op = drawclientop(client, &aa);
 			doflush = 0;
 			if(dstid==0 || (screenimage && dst->layer && dst->layer->screen->image->data == screenimage->data))
 				doflush = 1;	/* simplify test in loop */
@@ -1866,7 +1920,7 @@ drawmesg(Client *client, void *av, int n)
 				ox = p.x;
 				oy = p.y;
 				if(doflush){
-					esize = j;
+					esize = j + aa;
 					if(*a == 'p'){
 						if(y == 0){
 							c = memlineendsize(e0);
@@ -1892,11 +1946,10 @@ drawmesg(Client *client, void *av, int n)
 			}
 			if(y == 1)
 				dstflush(dstid, dst, Rect(p.x-esize, p.y-esize, p.x+esize+1, p.y+esize+1));
-			op = drawclientop(client);
 			if(*a == 'p')
-				mempoly(dst, pp, ni, e0, e1, j, src, sp, 0, op);
+				mempoly(dst, pp, ni, e0, e1, j, src, sp, aa, op);
 			else
-				memfillpoly(dst, pp, ni, e0, src, sp, 0, op);
+				memfillpoly(dst, pp, ni, e0, src, sp, aa, op);
 			free(pp);
 			m = u-a;
 			continue;
@@ -1954,7 +2007,7 @@ drawmesg(Client *client, void *av, int n)
 				error(Eshortdraw);
 			clipr = dst->clipr;
 			dst->clipr = r;
-			op = drawclientop(client);
+			op = drawclientop(client, nil);
 			bg = dst;
 			if(*a == 'x'){
 				/* paint background */
@@ -2073,7 +2126,7 @@ drawmesg(Client *client, void *av, int n)
 			mask = drawimage(client, a+41);
 			drawpoint(&q, a+45);
 			drawwarp(&w, a+53);
-			op = drawclientop(client);
+			op = drawclientop(client, nil);
 			memlaffinewarp(dst, p, r, src, sp, mask, q, &w, a[53+3*3*4]&1, op);
 			dstflush(dstid, dst, r);
 			continue;

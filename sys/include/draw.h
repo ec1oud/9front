@@ -105,6 +105,14 @@ typedef enum
 	DxorS	= DoutS|SoutD,	/* == SxorD */
 
 	Ncomp = 12,
+
+	/*
+	 * A modifier, not an operator: ask for the geometric primitives
+	 * to be drawn without antialiasing.  Drawop runs to 11, so the
+	 * top bits of the byte the O message carries are free.  The draw
+	 * device strips this before the operator reaches memdraw.
+	 */
+	Aliased	= 1<<4,
 } Drawop;
 
 /*

@@ -65,6 +65,8 @@ typedef enum
 	DxorS	= DoutS|SoutD,	/* == SxorD */
 .sp 0.1
 	Ncomp = 12,
+.sp 0.1
+	Aliased	= 1<<4,
 } Drawop;
 .PB
 .PD 0
@@ -345,6 +347,26 @@ The extended forms are named by adding an
 .RB - op
 suffix to the basic form.
 Only the basic forms are listed below.
+.PP
+.B Aliased
+is not an operator but a modifier, which may be set in the
+.B Drawop
+of an extended form alongside the operator.
+.IR Line ,
+.IR poly ,
+.IR fillpoly ,
+.IR bezier ,
+.IR ellipse ,
+.I arc
+and the rest of the geometric primitives are antialiased when the
+display is set to antialias them, see
+.IR draw (3);
+a program that needs its geometry to fall on exact pixels asks for
+.B Aliased
+in the operator of the call concerned.
+It has no effect on
+.I draw
+or on strings, whose smoothness is a property of the font.
 .TP
 .BI draw( dst\fP,\fP\ r\fP,\fP\ src\fP,\fP\ mask\fP,\fP\ p )
 .I Draw
@@ -932,5 +954,4 @@ T. Porter, T. Duff.
 These routines call the graphics error function on fatal errors.
 .SH BUGS
 Anti-aliased characters can be drawn by defining a font
-with multiple bits per pixel, but there are
-no anti-aliasing geometric primitives.
+with multiple bits per pixel.
