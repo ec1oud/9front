@@ -107,24 +107,23 @@ _memfillpolysc(Memimage *dst, Point *vert, int nvert, int w, Memimage *src, Poin
 	free(segtab);
 }
 
+/*
+ * Floor division and the matching non-negative remainder, done in
+ * vlong: num<<fixshift does not fit in a long once the polygon is
+ * more than a couple of thousand pixels tall.
+ */
 static long
-mod(long x, long y)
+fdivmod(vlong num, long den, long *rem)		/* den > 0 */
 {
-	long z;
+	vlong q;
 
-	z = x%y;
-	if((long)(((ulong)z)^((ulong)y)) > 0 || z == 0)
-		return z;
-	return z + y;
-}
-
-static long
-sdiv(long x, long y)
-{
-	if((long)(((ulong)x)^((ulong)y)) >= 0 || x == 0)
-		return x/y;
-
-	return (x+((y>>30)|1))/y-1;
+	q = num/den;
+	*rem = (long)(num - q*den);
+	if(*rem < 0){
+		q--;
+		*rem += den;
+	}
+	return (long)q;
 }
 
 static long
@@ -166,10 +165,7 @@ xscan(Memimage *dst, Seg **seg, Seg *segtab, int nseg, int wind, Memimage *src, 
 		}
 		s->num = s->p1.x - s->p0.x;
 		s->den = s->p1.y - s->p0.y;
-		s->dz = sdiv(s->num, s->den) << fixshift;
-		s->dzrem = mod(s->num, s->den) << fixshift;
-		s->dz += sdiv(s->dzrem, s->den);
-		s->dzrem = mod(s->dzrem, s->den);
+		s->dz = fdivmod((vlong)s->num << fixshift, s->den, &s->dzrem);
 		p++;
 	}
 	n = p-seg;
@@ -296,10 +292,7 @@ yscan(Memimage *dst, Seg **seg, Seg *segtab, int nseg, int wind, Memimage *src, 
 		}
 		s->num = s->p1.y - s->p0.y;
 		s->den = s->p1.x - s->p0.x;
-		s->dz = sdiv(s->num, s->den) << fixshift;
-		s->dzrem = mod(s->num, s->den) << fixshift;
-		s->dz += sdiv(s->dzrem, s->den);
-		s->dzrem = mod(s->dzrem, s->den);
+		s->dz = fdivmod((vlong)s->num << fixshift, s->den, &s->dzrem);
 		p++;
 	}
 	n = p-seg;
