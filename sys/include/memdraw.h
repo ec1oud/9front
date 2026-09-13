@@ -142,6 +142,7 @@ extern void	memline(Memimage*, Point, Point, int, int, int, Memimage*, Point, in
 extern void	mempoly(Memimage*, Point*, int, int, int, int, Memimage*, Point, int);
 extern void	memfillpoly(Memimage*, Point*, int, int, Memimage*, Point, int);
 extern void	_memfillpolysc(Memimage*, Point*, int, int, Memimage*, Point, int, int, int);
+extern int	_memfillpolyaa(Memimage*, Point*, int*, int, int, Memimage*, Point, int, int);
 extern void	memimagedraw(Memimage*, Rectangle, Memimage*, Point, Memimage*, Point, int);
 extern int	hwdraw(Memdrawparam*);
 extern int	_memfastblend;

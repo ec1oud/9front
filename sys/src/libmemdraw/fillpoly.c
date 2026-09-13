@@ -21,11 +21,17 @@ struct Seg
 };
 
 /*
- * What xscan does with a span.  The span arrives as the pixels
- * [x, x2) of row iy; an emitter that wants sub-pixel positions gets
- * them from the scan converter instead (see _memfillpolyaa).
+ * What xscan does with a span.  With ysup zero the span arrives as
+ * the pixels [x, x2) of row iy, as it always did; with ysup set it
+ * arrives in fixed point, unrounded, and iy is the pixel row that the
+ * sub-row it came from belongs to.
  */
 typedef void Emitfn(Fill*, long, long);
+
+enum {
+	Ysup	= 4,			/* sub-rows a pixel row is cut into */
+	Ysub	= 1<<Ysup,
+};
 
 struct Fill
 {
@@ -34,14 +40,29 @@ struct Fill
 	Point		sp;
 	int		op;
 	int		iy;		/* row the current span is on */
+
+	/* the rest is antialiasing only */
+	Memimage	*cim;		/* one GREY8 row of coverage */
+	ushort		*cov;		/* w+1 of them; a span may end on w */
+	int		x0;		/* cov[0] is the pixel at dst x0 */
+	int		w;
+	int		cy;		/* row cov is accumulating */
+	int		lox;		/* dirty range within cov */
+	int		hix;
+	int		fixshift;
+	int		ysup;
+	long		xlo;		/* clip, in fixed point */
+	long		xhi;
 };
 
 static	void	zsort(Seg**, Seg**);
 static	int	ycompare(void*, void*);
 static	int	xcompare(void*, void*);
 static	int	zcompare(void*, void*);
-static	void	xscan(Fill*, Seg**, Seg*, int, int, int, int, Emitfn*);
+static	void	xscan(Fill*, Seg**, Seg*, int, int, int, int, int, Emitfn*);
 static	void	yscan(Memimage*, Seg**, Seg*, int, int, Memimage*, Point, int, int);
+static	void	covemit(Fill*, long, long);
+static	void	covflush(Fill*);
 
 static void
 fillemit(Fill *f, long left, long right)
@@ -124,7 +145,7 @@ _memfillpolysc(Memimage *dst, Point *vert, int nvert, int w, Memimage *src, Poin
 	f.sp = sp;
 	f.op = op;
 	f.iy = 0;
-	xscan(&f, seg, segtab, nvert, w, detail, fixshift, fillemit);
+	xscan(&f, seg, segtab, nvert, w, detail, fixshift, 0, fillemit);
 	if(detail)
 		yscan(dst, seg, segtab, nvert, w, src, sp, fixshift, op);
 
@@ -171,7 +192,7 @@ smuldivmod(long x, long y, long z, long *mod)
 }
 
 static void
-xscan(Fill *f, Seg **seg, Seg *segtab, int nseg, int wind, int detail, int fixshift, Emitfn *emit)
+xscan(Fill *f, Seg **seg, Seg *segtab, int nseg, int wind, int detail, int fixshift, int ysup, Emitfn *emit)
 {
 	long y, maxy, x, x2, xerr, xden, onehalf;
 	Seg **ep, **next, **p, **q, *s;
@@ -210,11 +231,11 @@ xscan(Fill *f, Seg **seg, Seg *segtab, int nseg, int wind, int detail, int fixsh
 	maxx = clipr.max.x;
 
 	y = seg[0]->p0.y;
-	if(y < (clipr.min.y << fixshift))
-		y = clipr.min.y << fixshift;
+	if(y < (clipr.min.y << (fixshift+ysup)))
+		y = clipr.min.y << (fixshift+ysup);
 	iy = (y + onehalf) >> fixshift;
 	y = (iy << fixshift) + onehalf;
-	maxy = clipr.max.y << fixshift;
+	maxy = clipr.max.y << (fixshift+ysup);
 
 	ep = next = seg;
 
@@ -264,11 +285,16 @@ xscan(Fill *f, Seg **seg, Seg *segtab, int nseg, int wind, int detail, int fixsh
 			x = p[0]->z;
 			xerr = p[0]->zerr;
 			xden = p[0]->den;
-			ix = (x + onehalf) >> fixshift;
-			if(ix >= maxx)
-				break;
-			if(ix < minx)
-				ix = minx;
+			if(ysup){
+				if(x >= f->xhi)
+					break;
+			}else{
+				ix = (x + onehalf) >> fixshift;
+				if(ix >= maxx)
+					break;
+				if(ix < minx)
+					ix = minx;
+			}
 			cnt += p[0]->d;
 			p++;
 			for(;;) {
@@ -282,6 +308,17 @@ xscan(Fill *f, Seg **seg, Seg *segtab, int nseg, int wind, int detail, int fixsh
 				p++;
 			}
 			x2 = p[0]->z;
+			if(ysup){
+				if(x2 <= f->xlo)
+					continue;
+				if(x < f->xlo)
+					x = f->xlo;
+				if(x2 > f->xhi)
+					x2 = f->xhi;
+				f->iy = iy >> ysup;
+				(*emit)(f, x, x2);
+				continue;
+			}
 			ix2 = (x2 + onehalf) >> fixshift;
 			if(ix2 <= minx)
 				continue;
@@ -510,5 +547,227 @@ zcompare(void *a, void *b)
 		return -1;
 	if(z0 == z1)
 		return 0;
+	return 1;
+}
+
+/*
+ * Antialiasing.  The polygon is scanned at Ysub sub-rows to the pixel
+ * row, and each span contributes to the two pixels its ends fall in
+ * the fraction of them it actually covers, so a pixel's coverage is
+ * exact horizontally and quantised to Ysub vertically.  A pixel row of
+ * coverage is accumulated, turned into a GREY8 mask and drawn through
+ * in one memdraw -- the same thing an antialiased font does, and the
+ * reason no compositing code is needed here.
+ *
+ * The mask is a single row, so the memory is O(width) however big the
+ * polygon is, and the number of memdraw calls is no more than the
+ * aliased code's one per span.
+ */
+static void
+covemit(Fill *f, long x, long x2)
+{
+	long i, j, lo, hi, one, frac;
+	ushort *c;
+
+	if(f->iy != f->cy){
+		covflush(f);
+		f->cy = f->iy;
+	}
+	one = 1 << f->fixshift;
+	lo = x - f->xlo;
+	hi = x2 - f->xlo;
+	i = lo >> f->fixshift;
+	j = hi >> f->fixshift;
+	if(i < f->lox)
+		f->lox = i;
+	if(j >= f->hix)
+		f->hix = j+1;
+	c = f->cov;
+	if(i == j){
+		c[i] += hi - lo;
+		return;
+	}
+	c[i] += one - (lo & (one-1));
+	while(++i < j)
+		c[i] += one;
+	if((frac = hi & (one-1)) != 0)
+		c[j] += frac;
+}
+
+static void
+covflush(Fill *f)
+{
+	long i, n, sh;
+	uchar *b;
+	Rectangle r;
+	Point p;
+
+	if(f->lox >= f->hix)
+		return;
+	if(f->lox < 0)
+		f->lox = 0;
+	if(f->hix > f->w)
+		f->hix = f->w;
+	sh = f->ysup + f->fixshift;
+	n = f->hix - f->lox;
+	b = byteaddr(f->cim, Pt(f->lox, 0));
+	for(i = 0; i < n; i++){
+		b[i] = (f->cov[f->lox+i]*255 + (1<<(sh-1))) >> sh;
+		f->cov[f->lox+i] = 0;
+	}
+	r.min.x = f->x0 + f->lox;
+	r.min.y = f->cy;
+	r.max.x = f->x0 + f->hix;
+	r.max.y = f->cy + 1;
+	p = f->sp;
+	p.x += r.min.x;
+	p.y += r.min.y;
+	memdraw(f->dst, r, f->src, p, f->cim, Pt(f->lox, 0), f->op);
+	f->lox = f->w;
+	f->hix = 0;
+}
+
+/*
+ * Cases where painting partial coverage would be worse than not
+ * antialiasing at all.  Anything but SoverD gives a Porter-Duff answer
+ * for the edge pixels that is right by the book and wrong on a screen;
+ * S is allowed onto a greyscale image because that is how a coverage
+ * mask is built up (memarc does it).
+ */
+static int
+aaok(Memimage *dst, Memimage *src, int op)
+{
+	if(dst->depth < 8 || dst->chan == CMAP8)
+		return 0;
+	if(src->flags & Falpha)
+		return 0;
+	if(op == SoverD)
+		return 1;
+	if(op == S && dst->chan == GREY8)
+		return 1;
+	return 0;
+}
+
+/*
+ * Fill ncont closed contours, vert holding them end to end and cont[i]
+ * counting the vertices of each, with coordinates carrying fixshift
+ * fraction bits.  Contours wound the same way and a wind of ~0 give
+ * their union, which is how a stroke of many segments is drawn without
+ * the overlaps blending twice.
+ *
+ * Returns 0 having drawn nothing if it will not do the job, so that
+ * the caller can fall back on the aliased path.
+ */
+int
+_memfillpolyaa(Memimage *dst, Point *vert, int *cont, int ncont, int wind, Memimage *src, Point sp, int fixshift, int op)
+{
+	Seg **seg, *segtab;
+	Point p0;
+	Rectangle r;
+	Fill f;
+	long xmin, xmax;
+	int i, j, k, n, nvert;
+
+	if(ncont <= 0 || fixshift < 1 || fixshift + Ysup > 15)
+		return 0;
+	if(!aaok(dst, src, op))
+		return 0;
+	nvert = 0;
+	for(i = 0; i < ncont; i++){
+		if(cont[i] < 0)
+			return 0;
+		nvert += cont[i];
+	}
+	if(nvert <= 0)
+		return 1;
+	/*
+	 * y is about to be multiplied by Ysub, and the scan converter
+	 * keeps it in a long.  Anything this far outside the image is
+	 * better off drawn by the aliased code than wrapped around.
+	 */
+	for(i = 0; i < nvert; i++)
+		if(vert[i].y > (1<<26) || vert[i].y < -(1<<26)
+		|| vert[i].x > (1<<26) || vert[i].x < -(1<<26))
+			return 0;
+
+	r = dst->clipr;
+	if(rectclip(&r, dst->r) == 0)
+		return 1;
+
+	if((seg = malloc((nvert+2)*sizeof(Seg*))) == nil)
+		return 0;
+	if((segtab = malloc((nvert+1)*sizeof(Seg))) == nil){
+		free(seg);
+		return 0;
+	}
+
+	xmin = 0x7FFFFFFF;
+	xmax = -0x7FFFFFFF;
+	k = 0;
+	for(i = 0; i < ncont; i++){
+		n = cont[i];
+		if(n <= 0)
+			continue;
+		p0 = vert[k+n-1];
+		p0.y <<= Ysup;
+		for(j = 0; j < n; j++){
+			segtab[k+j].p0 = p0;
+			p0 = vert[k+j];
+			if(p0.x < xmin)
+				xmin = p0.x;
+			if(p0.x > xmax)
+				xmax = p0.x;
+			p0.y <<= Ysup;
+			segtab[k+j].p1 = p0;
+			segtab[k+j].d = 1;
+		}
+		k += n;
+	}
+
+	xmin = (xmin >> fixshift) - 1;
+	xmax = (xmax >> fixshift) + 2;
+	if(xmin < r.min.x)
+		xmin = r.min.x;
+	if(xmax > r.max.x)
+		xmax = r.max.x;
+	if(xmin >= xmax){
+		free(seg);
+		free(segtab);
+		return 1;
+	}
+
+	memset(&f, 0, sizeof f);
+	f.dst = dst;
+	f.src = src;
+	f.sp.x = (sp.x - vert[0].x) >> fixshift;
+	f.sp.y = (sp.y - vert[0].y) >> fixshift;
+	f.op = op;
+	f.x0 = xmin;
+	f.w = xmax - xmin;
+	f.fixshift = fixshift;
+	f.ysup = Ysup;
+	f.xlo = (long)xmin << fixshift;
+	f.xhi = (long)xmax << fixshift;
+	f.lox = f.w;
+	f.hix = 0;
+	f.cy = r.min.y - 1;
+	f.cov = mallocz((f.w+1)*sizeof(ushort), 1);
+	f.cim = allocmemimage(Rect(0, 0, f.w, 1), GREY8);
+	if(f.cov == nil || f.cim == nil){
+		free(f.cov);
+		if(f.cim != nil)
+			freememimage(f.cim);
+		free(seg);
+		free(segtab);
+		return 0;
+	}
+
+	xscan(&f, seg, segtab, nvert, wind, 0, fixshift, Ysup, covemit);
+	covflush(&f);
+
+	freememimage(f.cim);
+	free(f.cov);
+	free(seg);
+	free(segtab);
 	return 1;
 }
