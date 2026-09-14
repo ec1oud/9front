@@ -148,6 +148,40 @@ _memaawind(Point *v, int n, int dir)
 	}
 }
 
+/*
+ * Is the turn at a joint slight enough that the two quads already
+ * cover it, so that its disc can be left out?
+ *
+ * Each quad runs half a pixel past its endpoint, so the two outer
+ * edges cross -- leaving no notch to fill -- when the miter point is
+ * within that half pixel, which is (2*radius+1)*|sin| <= 1 + cos.
+ * The union then comes to a miter rather than a round, at most
+ * sqrt(w*w + 1/4) - w further out, a sixteenth of a pixel for a wide
+ * stroke.  For a thin one that test allows a quarter turn, where a
+ * miter is a different shape and not just a fatter one, so also
+ * insist the turn itself be slight.
+ *
+ * Worth doing because a flattened bezier turns by a fraction of a
+ * degree at every one of its joints, and the discs are three quarters
+ * of the geometry the scan converter then has to walk.
+ */
+static int
+flatjoint(int c0, int s0, int c1, int s1, int radius)
+{
+	vlong cross, dot, m;
+
+	dot = (vlong)c0*c1 + (vlong)s0*s1;
+	if(dot <= 0)			/* a right angle or worse */
+		return 0;
+	cross = (vlong)c0*s1 - (vlong)s0*c1;
+	if(cross < 0)
+		cross = -cross;
+	m = 2*radius + 1;
+	if(m < 4)
+		m = 4;			/* tan(turn/2) <= 1/4 regardless */
+	return m*cross <= (vlong)ICOSSCALE*ICOSSCALE + dot;
+}
+
 static Point
 pixcentre(Point p)
 {
@@ -161,19 +195,24 @@ _memstrokeaa(Memimage *dst, Point *vert, int nvert, int end0, int end1, int radi
 {
 	Point *pts, *pp, *quad0, *quad1, q, d, a0[5], a1[5];
 	Rectangle oclipr;
+	uchar *skipj;
 	int *cont, ncont, i, n, k, cos, sin, dx, dy, ok, nseg;
+	int pcos, psin, havprev;
 
 	if(nvert < 2 || radius < 0 || radius > 4096)
 		return 0;
 	k = _memaasides(radius);
 	n = 4*(nvert-1) + k*nvert + 16;
 	pts = malloc(n*sizeof(Point));
-	cont = malloc((2*nvert + 4)*sizeof(int));
+	/* the joints to leave out ride along on the contour lengths */
+	cont = malloc((2*nvert + 4)*sizeof(int) + nvert);
 	if(pts == nil || cont == nil){
 		free(pts);
 		free(cont);
 		return 0;
 	}
+	skipj = (uchar*)(cont + 2*nvert + 4);
+	memset(skipj, 0, nvert);
 
 	/* the caps first: an arrowhead decides where its segment's quad ends */
 	memset(a0, 0, sizeof a0);
@@ -198,10 +237,17 @@ _memstrokeaa(Memimage *dst, Point *vert, int nvert, int end0, int end1, int radi
 	nseg = 0;
 	quad0 = nil;
 	quad1 = nil;
+	havprev = 0;
+	pcos = psin = 0;
 	for(i = 1; i < nvert; i++){
 		if(eqpt(vert[i-1], vert[i]))
 			continue;
 		icossin2(vert[i].x-vert[i-1].x, vert[i].y-vert[i-1].y, &cos, &sin);
+		if(havprev && flatjoint(pcos, psin, cos, sin, radius))
+			skipj[i-1] = 1;
+		pcos = cos;
+		psin = sin;
+		havprev = 1;
 		dx = (sin*(2*radius+1))/2;
 		dy = (cos*(2*radius+1))/2;
 		q = pixcentre(vert[i-1]);
@@ -270,6 +316,8 @@ _memstrokeaa(Memimage *dst, Point *vert, int nvert, int end0, int end1, int radi
 		pp += n;
 	}
 	for(i = 1; i < nvert-1; i++){
+		if(skipj[i])
+			continue;
 		n = discpoly(pp, pixcentre(vert[i]), radius);
 		_memaawind(pp, n, 1);
 		cont[ncont++] = n;
