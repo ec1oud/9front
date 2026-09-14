@@ -31,7 +31,16 @@ typedef void Emitfn(Fill*, long, long);
 enum {
 	Ysup	= 4,			/* sub-rows a pixel row is cut into */
 	Ysub	= 1<<Ysup,
+
+	Vecrun	= 32,		/* shortest run worth handing to the vector unit */
 };
+
+/*
+ * Set by architecture code with a vector unit: add a constant to a run
+ * of coverage counters.  For a filled shape that run is the width of
+ * the shape, sixteen times a row, and it is where the time goes.
+ */
+void	(*_memvecaddrun)(ushort *c, usize n, usize val);
 
 struct Fill
 {
@@ -614,6 +623,48 @@ covemit(Fill *f, long x, long x2)
 		c[j] += frac;
 }
 
+/*
+ * The same, for a machine with a vector unit: the interior of the span
+ * is a constant added to a run of counters, which is one instruction
+ * per eight or so pixels instead of one each.  It is a separate
+ * function because covemit must stay a leaf: give it a call and the
+ * compiler stops keeping the loop's variables in registers, and the
+ * scalar path loses more than the vector path gains.
+ */
+static void
+veccovemit(Fill *f, long x, long x2)
+{
+	long i, j, lo, hi, one, frac;
+	ushort *c;
+
+	if(f->iy != f->cy){
+		covflush(f);
+		f->cy = f->iy;
+	}
+	one = 1 << f->fixshift;
+	lo = x - f->xlo;
+	hi = x2 - f->xlo;
+	i = lo >> f->fixshift;
+	j = hi >> f->fixshift;
+	if(i < f->lox)
+		f->lox = i;
+	if(j >= f->hix)
+		f->hix = j+1;
+	c = f->cov;
+	if(i == j){
+		c[i] += hi - lo;
+		return;
+	}
+	c[i] += one - (lo & (one-1));
+	if(j - i > Vecrun)
+		(*_memvecaddrun)(c+i+1, j-i-1, one);
+	else
+		while(++i < j)
+			c[i] += one;
+	if((frac = hi & (one-1)) != 0)
+		c[j] += frac;
+}
+
 static void
 covflush(Fill *f)
 {
@@ -782,7 +833,8 @@ _memfillpolyaa(Memimage *dst, Point *vert, int *cont, int ncont, int wind, Memim
 		return 0;
 	}
 
-	xscan(&f, seg, segtab, nvert, wind, 0, fixshift, Ysup, covemit);
+	xscan(&f, seg, segtab, nvert, wind, 0, fixshift, Ysup,
+		_memvecaddrun != nil? veccovemit: covemit);
 	covflush(&f);
 
 	freememimage(f.cim);
