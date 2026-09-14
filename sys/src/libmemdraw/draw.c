@@ -48,6 +48,13 @@ typedef int Subdraw(Memdrawparam*);
  */
 int	_memfastblend = 1;
 
+/*
+ * Set by architecture code that has a vector unit and a blend to use it
+ * with; it does a whole row of a solid colour through a GREY8 mask.
+ * nil means do it here, a pixel at a time.
+ */
+void	(*_memvecblend)(ulong *dst, uchar *mask, usize n, ulong src);
+
 static Subdraw chardraw, alphadraw, alphaoptdraw, memoptdraw;
 
 static Memimage*	memones;
@@ -2327,6 +2334,10 @@ alphaoptdraw(Memdrawparam *par)
 		wl = (ulong*)wp;
 		ewl = wl + dx;
 		m = mp;
+		if(_memvecblend != nil){
+			(*_memvecblend)(wl, m, dx, v);
+			continue;
+		}
 		while(wl < ewl){
 			if((ma = *m) == 0){		/* clear: leave the pixel alone */
 				wl++;
