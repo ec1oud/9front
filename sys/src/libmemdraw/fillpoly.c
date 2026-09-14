@@ -31,16 +31,8 @@ typedef void Emitfn(Fill*, long, long);
 enum {
 	Ysup	= 4,			/* sub-rows a pixel row is cut into */
 	Ysub	= 1<<Ysup,
-
-	Vecrun	= 32,		/* shortest run worth handing to the vector unit */
 };
 
-/*
- * Set by architecture code with a vector unit: add a constant to a run
- * of coverage counters.  For a filled shape that run is the width of
- * the shape, sixteen times a row, and it is where the time goes.
- */
-void	(*_memvecaddrun)(ushort *c, usize n, usize val);
 /*
  * Clear to leave out a stage, so that what it costs can be measured on
  * one binary: _memnoemit stops the coverage being accumulated at all,
@@ -66,6 +58,7 @@ struct Fill
 	int		bandn;		/* rows of it in use */
 	int		bandlox, bandhix;	/* their union, in cim's x */
 	ushort		*cov;		/* w+1 of them; a span may end on w */
+	schar		*run;		/* where whole-pixel runs start and end */
 	int		x0;		/* cov[0] is the pixel at dst x0 */
 	int		w;
 	int		cy;		/* row cov is accumulating */
@@ -665,12 +658,20 @@ zcompare(void *a, void *b)
  * The mask is a single row, so the memory is O(width) however big the
  * polygon is, and the number of memdraw calls is no more than the
  * aliased code's one per span.
+ *
+ * The pixels between a span's two ends are wholly covered, and there
+ * are sixteen spans to a pixel row, so adding a whole pixel's worth to
+ * each of them was where a filled shape's time went.  Instead run[]
+ * counts the spans that begin and end at each pixel, so that a run
+ * costs one increment and one decrement however long it is, and
+ * covflush recovers how many of them cover a pixel with a running sum
+ * along the row it has to walk anyway.  Those are the same additions
+ * in a different order, so the mask comes out unchanged.
  */
 static void
 covemit(Fill *f, long x, long x2)
 {
-	long i, j, lo, hi, one, frac;
-	ushort *c;
+	long i, j, lo, hi, one;
 
 	if(_memnoemit)
 		return;
@@ -687,60 +688,14 @@ covemit(Fill *f, long x, long x2)
 		f->lox = i;
 	if(j >= f->hix)
 		f->hix = j+1;
-	c = f->cov;
 	if(i == j){
-		c[i] += hi - lo;
+		f->cov[i] += hi - lo;
 		return;
 	}
-	c[i] += one - (lo & (one-1));
-	while(++i < j)
-		c[i] += one;
-	if((frac = hi & (one-1)) != 0)
-		c[j] += frac;
-}
-
-/*
- * The same, for a machine with a vector unit: the interior of the span
- * is a constant added to a run of counters, which is one instruction
- * per eight or so pixels instead of one each.  It is a separate
- * function because covemit must stay a leaf: give it a call and the
- * compiler stops keeping the loop's variables in registers, and the
- * scalar path loses more than the vector path gains.
- */
-static void
-veccovemit(Fill *f, long x, long x2)
-{
-	long i, j, lo, hi, one, frac;
-	ushort *c;
-
-	if(_memnoemit)
-		return;
-	if(f->iy != f->cy){
-		covflush(f);
-		f->cy = f->iy;
-	}
-	one = 1 << f->fixshift;
-	lo = x - f->xlo;
-	hi = x2 - f->xlo;
-	i = lo >> f->fixshift;
-	j = hi >> f->fixshift;
-	if(i < f->lox)
-		f->lox = i;
-	if(j >= f->hix)
-		f->hix = j+1;
-	c = f->cov;
-	if(i == j){
-		c[i] += hi - lo;
-		return;
-	}
-	c[i] += one - (lo & (one-1));
-	if(j - i > Vecrun)
-		(*_memvecaddrun)(c+i+1, j-i-1, one);
-	else
-		while(++i < j)
-			c[i] += one;
-	if((frac = hi & (one-1)) != 0)
-		c[j] += frac;
+	f->cov[i] += one - (lo & (one-1));
+	f->cov[j] += hi & (one-1);
+	f->run[i+1]++;
+	f->run[j]--;
 }
 
 /*
@@ -779,17 +734,27 @@ bandflush(Fill *f)
  * Turn this row's coverage into the band's next row of mask.  Rows
  * arrive in order but not always one after another, so the band is
  * zeroed when it starts and a row nothing touched stays zero.
+ *
+ * nrun is how many spans cover the pixel, which is the running sum of
+ * run[]; a whole pixel's worth of coverage for each of them is what
+ * covemit left for here to add.  Every increment run[] holds is
+ * matched by a decrement at or before the last pixel any span reached,
+ * so the sum comes back to zero by the end of the row and both arrays
+ * are left clear for the next one.
  */
 static void
 covflush(Fill *f)
 {
-	long i, n, sh;
+	long i, n, sh, one, nrun, end;
+	ushort *cov;
+	schar *run;
 	uchar *b;
 
 	if(f->lox >= f->hix)
 		return;
 	if(f->lox < 0)
 		f->lox = 0;
+	end = f->hix;			/* a span may end on w, the mask stops at it */
 	if(f->hix > f->w)
 		f->hix = f->w;
 	if(f->bandn > 0
@@ -807,12 +772,23 @@ covflush(Fill *f)
 		f->bandlox = f->lox;
 	if(f->hix > f->bandhix)
 		f->bandhix = f->hix;
+	one = 1 << f->fixshift;
 	sh = f->ysup + f->fixshift;
 	n = f->hix - f->lox;
+	cov = f->cov + f->lox;
+	run = f->run + f->lox;
 	b = byteaddr(f->cim, Pt(f->lox, f->cy - f->bandy));
+	nrun = 0;
 	for(i = 0; i < n; i++){
-		b[i] = (f->cov[f->lox+i]*255 + (1<<(sh-1))) >> sh;
-		f->cov[f->lox+i] = 0;
+		nrun += run[i];
+		run[i] = 0;
+		b[i] = ((cov[i] + nrun*one)*255 + (1<<(sh-1))) >> sh;
+		cov[i] = 0;
+	}
+	while(i < end - f->lox){		/* the pixel past the mask */
+		run[i] = 0;
+		cov[i] = 0;
+		i++;
 	}
 	f->lox = f->w;
 	f->hix = 0;
@@ -976,7 +952,9 @@ _memfillpolyaa(Memimage *dst, Point *vert, int *cont, int ncont, int wind, Memim
 	f.lox = f.w;
 	f.hix = 0;
 	f.cy = r.min.y - 1;
-	f.cov = mallocz((f.w+1)*sizeof(ushort), 1);
+	/* cov and run in one allocation; a byte array needs no alignment */
+	f.cov = mallocz((f.w+1)*(sizeof(ushort)+1), 1);
+	f.run = f.cov != nil? (schar*)(f.cov + f.w+1): nil;
 	/* as many rows as fit in a couple of pages, to bound the buffer */
 	f.nband = 8192/f.w;
 	if(f.nband < 1)
@@ -993,8 +971,7 @@ _memfillpolyaa(Memimage *dst, Point *vert, int *cont, int ncont, int wind, Memim
 		return 0;
 	}
 
-	xscan(&f, seg, segtab, nvert, wind, 0, fixshift, Ysup,
-		_memvecaddrun != nil? veccovemit: covemit);
+	xscan(&f, seg, segtab, nvert, wind, 0, fixshift, Ysup, covemit);
 	covflush(&f);
 	bandflush(&f);
 
