@@ -691,117 +691,90 @@ celldrop(Fill *f, long x, long dy, long fx)
 }
 
 /*
- * A segment of an edge that stays within one pixel row and within the
- * cells, from xa at the top to xb at the bottom, crossing dy of
- * height in the direction dir.  It is monotonic in x, so it is cut at
- * each pixel boundary it passes and each piece gets the share of the
- * height its share of the width earns -- by a remainder DDA, so that
- * the pieces add up to exactly dy.
+ * A segment of an edge that stays within one pixel row, from xa at the
+ * top to xb at the bottom, crossing dy of height in the direction dir.
+ * It is monotonic in x, so it is cut at each pixel boundary it passes
+ * and each piece gets the share of the height its share of the width
+ * earns -- by a remainder DDA, so that the pieces add up to exactly
+ * dy.  Which end is which does not matter to any of that: a column's
+ * area depends on the mean of the two x positions in it, so the
+ * segment is turned to run rightwards and there is one case, not two.
+ *
+ * Only the cells [0, w] exist and a segment can run far outside them
+ * -- memarc's wedge runs a thousand pixels out -- so the columns
+ * outside are not walked.  The ones on the left are skipped by working
+ * out the cumulative height at the boundary directly, which leaves the
+ * DDA in exactly the state walking them would have; the ones on the
+ * right are left to pile into cell w, which the mask never reads.  So
+ * what lands in a visible cell does not depend on where the boundary
+ * is, which is what cliptest checks, and it has to be exact: rounding
+ * the split instead cost the last pixel inside a clip one level of
+ * grey.
  */
 static void
 cellrow(Fill *f, long xa, long xb, long dy, int dir)
 {
-	long one, fx1, fx2, ex1, ex2, dx, first, d, lift, rem, mod, p, dyall;
-	int incr;
+	long one, dx, ex, ex2, fx1, fx2, d, lift, rem, mod, dyall, t;
+	vlong q;
 
 	one = 1 << f->fixshift;
-	dyall = dy;
-	ex1 = xa >> f->fixshift;
-	ex2 = xb >> f->fixshift;
-	fx1 = xa - (ex1 << f->fixshift);
-	fx2 = xb - (ex2 << f->fixshift);
-
-	if(ex1 == ex2){
-		celldrop(f, ex1, dir*dy, fx1 + fx2);
-		return;
+	if(xa > xb){
+		t = xa;
+		xa = xb;
+		xb = t;
 	}
-	if(xb > xa){
-		first = one;
-		incr = 1;
-		dx = xb - xa;
-	}else{
-		first = 0;
-		incr = -1;
-		dx = xa - xb;
-	}
-
-	p = dy*(first - fx1)*incr;		/* out to the first boundary */
-	d = p/dx;
-	mod = p%dx;
-	celldrop(f, ex1, dir*d, fx1 + first);
-	dy -= d;
-	ex1 += incr;
-
-	if(ex1 != ex2){
-		p = dyall*one;			/* a whole pixel of width */
-		lift = p/dx;
-		rem = p%dx;
-		while(ex1 != ex2){
-			d = lift;
-			mod += rem;
-			if(mod >= dx){
-				mod -= dx;
-				d++;
-			}
-			celldrop(f, ex1, dir*d, one);
-			dy -= d;
-			ex1 += incr;
-		}
-	}
-	celldrop(f, ex2, dir*dy, fx2 + one - first);
-}
-
-/*
- * The same, clipped in x.  An edge outside the cells keeps its height
- * and loses its area, at whichever end it went out; an edge that
- * straddles is cut where it crosses and its outside piece treated
- * that way.  The height has to be kept even where nothing can come of
- * it, because the running sum along a row relies on the heights of a
- * closed contour cancelling out, and it is what says how far right
- * the sum has to be carried: a shape whose right side is a thousand
- * pixels off the image still covers every pixel of it.
- */
-static void
-cellclip(Fill *f, long xa, long xb, long dy, int dir)
-{
-	long d, dx;
-
-	if(xa <= 0 && xb <= 0){
-		celldrop(f, 0, dir*dy, 0);
-		return;
-	}
-	if(xa >= f->xw && xb >= f->xw){
+	if(xa >= f->xw){		/* none of it is visible */
 		celldrop(f, f->w, dir*dy, 0);
 		return;
 	}
-	/*
-	 * A nearly horizontal edge can run out of both ends of one row,
-	 * so the width has to be taken again after the first cut, and
-	 * the product needs a vlong: x reaches far outside the image
-	 * while the height of a row never exceeds one pixel.
-	 */
-	if(xa < 0 || xb < 0){
-		dx = xa < xb? xb - xa: xa - xb;
-		d = (vlong)dy*(xa < 0? -xa: -xb)/dx;
+	if(xb <= 0){			/* all of it covers all of them */
+		celldrop(f, 0, dir*dy, 0);
+		return;
+	}
+	dyall = dy;
+	dx = xb - xa;
+	mod = 0;
+	if(xa < 0){
+		q = (vlong)dyall*-xa;
+		d = q/dx;
+		mod = q%dx;
 		celldrop(f, 0, dir*d, 0);
 		dy -= d;
-		if(xa < 0)
-			xa = 0;
-		else
-			xb = 0;
+		xa = 0;
 	}
-	if(xa > f->xw || xb > f->xw){
-		dx = xa < xb? xb - xa: xa - xb;
-		d = (vlong)dy*((xa > f->xw? xa: xb) - f->xw)/dx;
-		celldrop(f, f->w, dir*d, 0);
+	if(xb > f->xw)
+		xb = f->xw;
+	ex = xa >> f->fixshift;
+	ex2 = xb >> f->fixshift;
+	fx1 = xa - (ex << f->fixshift);
+	fx2 = xb - (ex2 << f->fixshift);
+	if(ex == ex2){
+		celldrop(f, ex, dir*dy, fx1 + fx2);
+		return;
+	}
+	q = (vlong)dyall*one;		/* a whole pixel of width */
+	lift = q/dx;
+	rem = q%dx;
+	if(fx1 != 0){			/* out to the first boundary */
+		q = (vlong)dyall*(one - fx1);
+		d = q/dx;
+		mod = q%dx;
+		celldrop(f, ex, dir*d, fx1 + one);
 		dy -= d;
-		if(xa > f->xw)
-			xa = f->xw;
-		else
-			xb = f->xw;
+		ex++;
 	}
-	if(dy > 0)
-		cellrow(f, xa, xb, dy, dir);
+	while(ex != ex2){
+		d = lift;
+		mod += rem;
+		if(mod >= dx){
+			mod -= dx;
+			d++;
+		}
+		celldrop(f, ex, dir*d, one);
+		dy -= d;
+		ex++;
+	}
+	celldrop(f, ex2, dir*dy, fx2);
 }
 
 /*
@@ -831,7 +804,7 @@ celledge(Fill *f, Seg *s, long ytop, long ybot, long z, long zn)
 		xb = s->p1.x - f->xlo;
 	}
 	if(y0 < y1)
-		cellclip(f, xa, xb, y1 - y0, s->d);
+		cellrow(f, xa, xb, y1 - y0, s->d);
 }
 
 /*
