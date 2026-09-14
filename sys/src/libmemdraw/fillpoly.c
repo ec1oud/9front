@@ -178,6 +178,11 @@ _memfillpolysc(Memimage *dst, Point *vert, int nvert, int w, Memimage *src, Poin
  * Floor division and the matching non-negative remainder, done in
  * vlong: num<<fixshift does not fit in a long once the polygon is
  * more than a couple of thousand pixels tall.
+ *
+ * The scan converter holds an edge's x as z + zerr/den with zerr in
+ * [0, den), so the quotient it needs is the floor and not the
+ * truncation; the two differ by one when the product is negative,
+ * which is every edge that leans left.
  */
 static long
 fdivmod(vlong num, long den, long *rem)		/* den > 0 */
@@ -191,25 +196,6 @@ fdivmod(vlong num, long den, long *rem)		/* den > 0 */
 		*rem += den;
 	}
 	return (long)q;
-}
-
-static long
-smuldivmod(long x, long y, long z, long *mod)
-{
-	vlong vx;
-
-	if(x == 0 || y == 0){
-		*mod = 0;
-		return 0;
-	}
-	vx = x;
-	vx *= y;
-	*mod = vx % z;
-	if(*mod < 0)
-		*mod += z;	/* z is always >0 */
-	if((vx < 0) == (z < 0))
-		return vx/z;
-	return -((-vx)/z);
 }
 
 /*
@@ -342,7 +328,8 @@ xscan(Fill *f, Seg **seg, Seg *segtab, int nseg, int wind, int detail, int fixsh
 			if(s->p1.y < y)
 				continue;
 			s->z = s->p0.x;
-			s->z += smuldivmod(y - s->p0.y, s->num, s->den, &s->zerr);
+			s->z += fdivmod((vlong)(y - s->p0.y)*s->num,
+				s->den, &s->zerr);
 			if(s->zerr < 0 || s->zerr >= s->den)
 				print("bad ratzerr2: %ld den %ld ratdzrem %ld\n", s->zerr, s->den, s->dzrem);
 			*q++ = s;
@@ -472,7 +459,8 @@ yscan(Memimage *dst, Seg **seg, Seg *segtab, int nseg, int wind, Memimage *src, 
 			if(s->p1.x < x)
 				continue;
 			s->z = s->p0.y;
-			s->z += smuldivmod(x - s->p0.x, s->num, s->den, &s->zerr);
+			s->z += fdivmod((vlong)(x - s->p0.x)*s->num,
+				s->den, &s->zerr);
 			if(s->zerr < 0 || s->zerr >= s->den)
 				print("bad ratzerr2: %ld den %ld ratdzrem %ld\n", s->zerr, s->den, s->dzrem);
 			*q++ = s;
