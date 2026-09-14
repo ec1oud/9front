@@ -41,6 +41,15 @@ enum {
  * the shape, sixteen times a row, and it is where the time goes.
  */
 void	(*_memvecaddrun)(ushort *c, usize n, usize val);
+/*
+ * Clear to leave out a stage, so that what it costs can be measured on
+ * one binary: _memnoemit stops the coverage being accumulated at all,
+ * _memnodraw accumulates it but does not draw.  The same idea as
+ * _memfastblend, and how the three-way split of what antialiasing
+ * costs was arrived at.
+ */
+int	_memnoemit;
+int	_memnodraw;
 
 struct Fill
 {
@@ -224,12 +233,56 @@ smuldivmod(long x, long y, long z, long *mod)
 	return -((-vx)/z);
 }
 
+/*
+ * How many more rows can reuse the active edge list exactly as it
+ * stands: nothing in it expires, nothing new starts, and no two of
+ * them cross.  Only then does it have to be rebuilt and re-sorted.
+ *
+ * Antialiasing scans sixteen sub-rows to the pixel row, and on any
+ * shape bigger than a few pixels none of those three things happens
+ * within a row, so all but the first of the sixteen can skip the
+ * bookkeeping and just step.
+ *
+ * The step adds dz and carries at most one more, so an edge can gain
+ * on the one after it by dz-dz'+1 a row; that is the bound used here,
+ * and two straight edges in order at both ends of a run are in order
+ * throughout it.
+ */
+static long
+coherent(Seg **seg, Seg **ep, Seg **next, long y, long maxy, int fixshift)
+{
+	Seg **p;
+	long n, k, step;
+
+	step = 1 << fixshift;
+	n = (maxy - y)/step;
+	for(p = seg; p < ep; p++){
+		k = (p[0]->p1.y - y)/step;	/* until it expires */
+		if(k < n)
+			n = k;
+	}
+	if(*next != nil){
+		k = (next[0]->p0.y - y)/step;	/* until the next one starts */
+		if(k < n)
+			n = k;
+	}
+	for(p = seg; p+1 < ep; p++){
+		k = p[0]->dz - p[1]->dz + 1;
+		if(k <= 0)
+			continue;		/* it can never catch up */
+		k = (p[1]->z - p[0]->z)/k;
+		if(k < n)
+			n = k;
+	}
+	return n > 0? n: 0;
+}
+
 static void
 xscan(Fill *f, Seg **seg, Seg *segtab, int nseg, int wind, int detail, int fixshift, int ysup, Emitfn *emit)
 {
 	long y, maxy, x, x2, xerr, xden, onehalf;
 	Seg **ep, **next, **p, **q, *s;
-	long n, i, iy, cnt, ix, ix2, minx, maxx;
+	long n, i, iy, cnt, ix, ix2, minx, maxx, run;
 	Rectangle clipr;
 	Point pt;
 
@@ -271,8 +324,23 @@ xscan(Fill *f, Seg **seg, Seg *segtab, int nseg, int wind, int detail, int fixsh
 	maxy = clipr.max.y << (fixshift+ysup);
 
 	ep = next = seg;
+	run = 0;
 
 	while(y<maxy) {
+		if(run > 0) {
+			/* nothing can have changed: step and go */
+			run--;
+			for(p = seg; p < ep; p++) {
+				s = *p;
+				s->z += s->dz;
+				s->zerr += s->dzrem;
+				if(s->zerr >= s->den) {
+					s->z++;
+					s->zerr -= s->den;
+				}
+			}
+			goto emit;
+		}
 		for(q = p = seg; p < ep; p++) {
 			s = *p;
 			if(s->p1.y < y)
@@ -312,7 +380,9 @@ xscan(Fill *f, Seg **seg, Seg *segtab, int nseg, int wind, int detail, int fixsh
 		}
 
 		zsort(seg, ep);
+		run = coherent(seg, ep, next, y, maxy, fixshift);
 
+	emit:
 		for(p = seg; p < ep; p++) {
 			cnt = 0;
 			x = p[0]->z;
@@ -602,6 +672,8 @@ covemit(Fill *f, long x, long x2)
 	long i, j, lo, hi, one, frac;
 	ushort *c;
 
+	if(_memnoemit)
+		return;
 	if(f->iy != f->cy){
 		covflush(f);
 		f->cy = f->iy;
@@ -641,6 +713,8 @@ veccovemit(Fill *f, long x, long x2)
 	long i, j, lo, hi, one, frac;
 	ushort *c;
 
+	if(_memnoemit)
+		return;
 	if(f->iy != f->cy){
 		covflush(f);
 		f->cy = f->iy;
@@ -683,6 +757,10 @@ bandflush(Fill *f)
 	Rectangle r;
 	Point p;
 
+	if(_memnodraw){
+		f->bandn = 0;
+		return;
+	}
 	if(f->bandn > 0 && f->bandlox < f->bandhix){
 		r.min.x = f->x0 + f->bandlox;
 		r.min.y = f->bandy;
