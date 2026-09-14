@@ -153,6 +153,7 @@ extern int	_memaaop(Memimage*, Memimage*, int);
 extern int	_memaaok(Memimage*, Memimage*, int);
 extern int	_memfillpolyaa(Memimage*, Point*, int*, int, int, Memimage*, Point, int, int);
 extern int	_memstrokeaa(Memimage*, Point*, int, int, int, int, Memimage*, Point, Rectangle, int);
+extern int	_memarcaa(Memimage*, Point, int, int, int, Memimage*, Point, int, int, int, int);
 extern int	_memaasides(int);
 extern void	_memaawind(Point*, int, int);
 extern void	memimagedraw(Memimage*, Rectangle, Memimage*, Point, Memimage*, Point, int);

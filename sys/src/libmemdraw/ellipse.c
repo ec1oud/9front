@@ -131,16 +131,24 @@ step(State *s)
  * rounds to 2 parts in 1024 where it wants 2.6, and a third of the
  * error comes straight back.
  */
+static long
+ellipseaxis(int a, int k)
+{
+	int fac;
+
+	fac = 65536 + 2*(323396/(k*k))/3;
+	return ((vlong)a*(ICOSSCALE/2)*fac) >> 16;	/* in 1/ICOSSCALE px */
+}
+
 static int
 ellipsepoly(Point *pp, Point c, int a, int b, int k, int dir)
 {
-	int i, step, ic, is, fac;
+	int i, step, ic, is;
 	long ax, bx;
 
 	step = 360/k;
-	fac = 65536 + 2*(323396/(k*k))/3;
-	ax = ((vlong)a*(ICOSSCALE/2)*fac) >> 16;	/* in 1/ICOSSCALE px */
-	bx = ((vlong)b*(ICOSSCALE/2)*fac) >> 16;
+	ax = ellipseaxis(a, k);
+	bx = ellipseaxis(b, k);
 	for(i = 0; i < k; i++){
 		icossin(i*step, &ic, &is);
 		pp[i].x = c.x + ax*ic/ICOSSCALE;
@@ -178,6 +186,166 @@ ellipseaa(Memimage *dst, Point c, int a, int b, int t, Memimage *src, Point sp, 
 	if(ai > 0 && bi > 0)
 		cont[ncont++] = ellipsepoly(pts+k, cfix, ai, bi, k, -1);
 	ok = _memfillpolyaa(dst, pts, cont, ncont, ~0, src,
+		mulpt(sp, ICOSSCALE), 10, op);
+	free(pts);
+	return ok;
+}
+
+/*
+ * Where the ray at polar angle theta meets the ellipse: the ellipse's
+ * parameter there is not theta, because squashing a circle squashes
+ * its angles, but tan t = (a/b) tan theta, so the parametric direction
+ * is the direction of (b cos theta, a sin theta) -- which icossin2
+ * gives without an arctangent.
+ */
+static void
+raydir(int a, int b, int ic, int is, int *pc, int *ps)
+{
+	icossin2(b*ic, a*is, pc, ps);
+}
+
+/*
+ * Is the ellipse point whose offset from the centre is (px, py) inside
+ * the wedge between the rays at alpha and beta?  Two cross products:
+ * counterclockwise of the first and clockwise of the second, or either
+ * of those when the wedge is the reflex one.
+ */
+static int
+inwedge(long px, long py, int ac, int as, int bc, int bs, int phi)
+{
+	long u, v;
+
+	u = ac*py - as*px;
+	v = bc*py - bs*px;
+	if(phi <= 180)
+		return u >= 0 && v <= 0;
+	return u >= 0 || v <= 0;
+}
+
+static Point
+arcpt(Point c, long ax, long by, int pc, int ps)
+{
+	Point p;
+
+	p.x = c.x + ax*pc/ICOSSCALE;
+	p.y = c.y + by*ps/ICOSSCALE;
+	return p;
+}
+
+/*
+ * Put the arc's boundary from the alpha ray to the beta ray into pp,
+ * along the ellipse with corrected semiaxes (ax, by) and true ones
+ * (a, b).  The vertices between the ends are the ones a whole ellipse
+ * would have, so they keep the even spacing the sagitta correction
+ * assumes; only the two at the ends are put where the rays fall.  The
+ * ones inside the wedge are one contiguous run, the parameter being
+ * monotonic in the angle, so the run is found once and followed.
+ */
+static int
+arcside(Point *pp, Point c, int a, int b, long ax, long by, int k,
+	int ac, int as, int bc, int bs, int phi)
+{
+	int i, j, step, np, start, pc, ps;
+
+	step = 360/k;
+	np = 0;
+	raydir(a, b, ac, as, &pc, &ps);
+	pp[np++] = arcpt(c, ax, by, pc, ps);
+
+	/* where the run of vertices inside the wedge begins */
+	start = -1;
+	for(i = 0; i < k && start < 0; i++){
+		icossin(i*step, &pc, &ps);
+		if(!inwedge((long)a*pc, (long)b*ps, ac, as, bc, bs, phi))
+			continue;
+		icossin(((i+k-1)%k)*step, &pc, &ps);
+		if(!inwedge((long)a*pc, (long)b*ps, ac, as, bc, bs, phi))
+			start = i;
+	}
+	if(start < 0)
+		start = 0;		/* all of them, or none */
+	for(j = 0; j < k; j++){
+		i = (start + j) % k;
+		icossin(i*step, &pc, &ps);
+		if(!inwedge((long)a*pc, (long)b*ps, ac, as, bc, bs, phi))
+			break;
+		pp[np++] = arcpt(c, ax, by, pc, ps);
+	}
+	raydir(a, b, bc, bs, &pc, &ps);
+	pp[np++] = arcpt(c, ax, by, pc, ps);
+	return np;
+}
+
+static void
+reverse(Point *p, int n)
+{
+	Point t;
+	int i;
+
+	for(i = 0; i < n/2; i++){
+		t = p[i];
+		p[i] = p[n-1-i];
+		p[n-1-i] = t;
+	}
+}
+
+/*
+ * An arc as one closed contour: out along the ray at alpha, round the
+ * outer boundary, in along the ray at beta, and back round the inner
+ * boundary -- or through the centre, for a filled sector.
+ *
+ * It used to be a mask: a wedge polygon and a whole ring, each drawn
+ * into an image of the ellipse's bounding box, intersected by
+ * multiplying their coverages, and composited through.  That cannot
+ * get the two cuts right -- a pixel half covered by the ring and half
+ * by the wedge is not a quarter covered by the arc -- and it cost
+ * three images, three clears, two fills and two composites over the
+ * whole box where this costs one polygon over the arc.
+ */
+int
+_memarcaa(Memimage *dst, Point c, int a, int b, int t, Memimage *src,
+	Point sp, int alpha, int beta, int phi, int op)
+{
+	Point *pts, cfix;
+	int cont[1], k, ao, bo, ai, bi, ok, np, ac, as, bc, bs;
+	long axo, byo, axi, byi;
+
+	if(a > 512 || b > 512 || t > 512 || a <= 0 || b <= 0)
+		return 0;
+	if(t < 0){
+		ao = 2*a+1;
+		bo = 2*b+1;
+		ai = bi = 0;
+	}else{
+		ao = 2*(a+t)+1;
+		bo = 2*(b+t)+1;
+		ai = 2*(a-t)-1;
+		bi = 2*(b-t)-1;
+	}
+	k = _memaasides(ao > bo? ao/2: bo/2);
+	if((pts = malloc((2*k + 8)*sizeof(Point))) == nil)
+		return 0;
+	axo = ellipseaxis(ao, k);
+	byo = ellipseaxis(bo, k);
+	axi = ellipseaxis(ai, k);
+	byi = ellipseaxis(bi, k);
+	cfix.x = ICOSSCALE*c.x + ICOSSCALE/2;
+	cfix.y = ICOSSCALE*c.y + ICOSSCALE/2;
+	icossin(alpha, &ac, &as);
+	icossin(beta, &bc, &bs);
+
+	np = arcside(pts, cfix, ao, bo, axo, byo, k, ac, as, bc, bs, phi);
+	if(ai > 0 && bi > 0){
+		/* the inner boundary closes the contour, so it runs back */
+		ok = arcside(pts+np, cfix, ai, bi, axi, byi, k,
+			ac, as, bc, bs, phi);
+		reverse(pts+np, ok);
+		np += ok;
+	}else
+		pts[np++] = cfix;
+	cont[0] = np;
+	_memaawind(pts, np, 1);
+	ok = _memfillpolyaa(dst, pts, cont, 1, ~0, src,
 		mulpt(sp, ICOSSCALE), 10, op);
 	free(pts);
 	return ok;

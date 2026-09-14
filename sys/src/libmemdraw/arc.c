@@ -73,6 +73,16 @@ memarc(Memimage *dst, Point c, int a, int b, int t, Memimage *src, Point sp, int
 	if(w < 0)
 		w = 0;
 
+	/*
+	 * Antialiased, an arc is one closed contour and needs none of
+	 * the masking below; see _memarcaa.  It declines for radii too
+	 * big to polygonalise, and for an operator that cannot be
+	 * antialiased at all.
+	 */
+	if(aa && _memaaok(dst, src, op)
+	&& _memarcaa(dst, c, a, b, t, src, sp, alpha, beta, phi, op))
+		return;
+
 	rect = Rect(-a-w, -b-w, a+w+1, b+w+1);
 	m = rect.max.x;	/* inradius of bounding square */
 	if(m < rect.max.y)
