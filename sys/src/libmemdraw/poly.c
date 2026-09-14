@@ -15,8 +15,14 @@ mempoly(Memimage *dst, Point *vert, int nvert, int end0, int end1, int radius, M
 	/*
 	 * Antialiased, the whole polyline is stroked at once: drawn a
 	 * segment at a time it would blend against itself at every joint.
+	 * Ask first whether the operator can be antialiased at all --
+	 * building the union of the quads, the joints and the caps is most
+	 * of the work, and throwing it away afterwards cost the operators
+	 * that cannot use it twice over.
 	 */
-	if(aa && _memstrokeaa(dst, vert, nvert, end0, end1, radius, src, sp, dst->clipr, op))
+	if(aa && _memaaok(dst, src, op)
+	&& _memstrokeaa(dst, vert, nvert, end0, end1, radius, src, sp,
+		dst->clipr, op))
 		return;
 	d = subpt(sp, vert[0]);
 	for(i=1; i<nvert; i++){

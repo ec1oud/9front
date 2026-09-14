@@ -315,7 +315,7 @@ _memimageline(Memimage *dst, Point p0, Point p1, int end0, int end1, int radius,
 		return;
 	if((src->flags&Frepl)==0 && rectclip(&clipr, rectsubpt(src->r, d))==0)
 		return;
-	if(aa){
+	if(aa && _memaaok(dst, src, op)){
 		v[0] = p0;
 		v[1] = p1;
 		if(_memstrokeaa(dst, v, 2, end0, end1, radius, src, sp, clipr, op))

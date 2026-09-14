@@ -747,8 +747,8 @@ covflush(Fill *f)
  * S is allowed onto a greyscale image because that is how a coverage
  * mask is built up (memarc does it).
  */
-static int
-aaok(Memimage *dst, Memimage *src, int op)
+int
+_memaaok(Memimage *dst, Memimage *src, int op)
 {
 	if(dst->depth < 8 || dst->chan == CMAP8)
 		return 0;
@@ -783,7 +783,7 @@ _memfillpolyaa(Memimage *dst, Point *vert, int *cont, int ncont, int wind, Memim
 
 	if(ncont <= 0 || fixshift < 1 || fixshift + Ysup > 15)
 		return 0;
-	if(!aaok(dst, src, op))
+	if(!_memaaok(dst, src, op))
 		return 0;
 	nvert = 0;
 	for(i = 0; i < ncont; i++){

@@ -176,7 +176,7 @@ memellipse(Memimage *dst, Point c, int a, int b, int t, Memimage *src, Point sp,
 		a = -a;
 	if(b < 0)
 		b = -b;
-	if(aa && ellipseaa(dst, c, a, b, t, src, sp, op))
+	if(aa && _memaaok(dst, src, op) && ellipseaa(dst, c, a, b, t, src, sp, op))
 		return;
 	p.dst = dst;
 	p.src = src;
