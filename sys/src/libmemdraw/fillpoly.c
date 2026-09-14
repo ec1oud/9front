@@ -21,22 +21,9 @@ struct Seg
 };
 
 /*
- * What xscan does with a span.  With ysup zero the span arrives as
- * the pixels [x, x2) of row iy, as it always did; with ysup set it
- * arrives in fixed point, unrounded, and iy is the pixel row that the
- * sub-row it came from belongs to.
- */
-typedef void Emitfn(Fill*, long, long);
-
-enum {
-	Ysup	= 4,			/* sub-rows a pixel row is cut into */
-	Ysub	= 1<<Ysup,
-};
-
-/*
  * Clear to leave out a stage, so that what it costs can be measured on
- * one binary: _memnoemit stops the coverage being accumulated at all,
- * _memnodraw accumulates it but does not draw.  The same idea as
+ * one binary: _memnoemit stops the cells being accumulated at all,
+ * _memnodraw accumulates them but does not draw.  The same idea as
  * _memfastblend, and how the three-way split of what antialiasing
  * costs was arrived at.
  */
@@ -57,28 +44,26 @@ struct Fill
 	int		bandy;		/* which row cim's first row is */
 	int		bandn;		/* rows of it in use */
 	int		bandlox, bandhix;	/* their union, in cim's x */
-	ushort		*cov;		/* w+1 of them; a span may end on w */
-	schar		*run;		/* where whole-pixel runs start and end */
-	int		x0;		/* cov[0] is the pixel at dst x0 */
+	long		*cell;		/* w+2: an edge reaches one past */
+	int		x0;		/* cell[0] is the pixel at dst x0 */
 	int		w;
-	int		cy;		/* row cov is accumulating */
-	int		lox;		/* dirty range within cov */
+	int		wind;		/* the fill rule */
+	int		cy;		/* row the cells are accumulating */
+	int		lox;		/* dirty range within them */
 	int		hix;
 	int		fixshift;
-	int		ysup;
-	long		xlo;		/* clip, in fixed point */
-	long		xhi;
+	long		xlo;		/* their left edge, in fixed point */
+	long		xw;		/* and their width */
 };
 
 static	void	zsort(Seg**, Seg**);
 static	int	ycompare(void*, void*);
 static	int	xcompare(void*, void*);
 static	int	zcompare(void*, void*);
-static	void	xscan(Fill*, Seg**, Seg*, int, int, int, int, int, Emitfn*);
+static	void	xscan(Fill*, Seg**, Seg*, int, int, int, int);
 static	void	yscan(Memimage*, Seg**, Seg*, int, int, Memimage*, Point, int, int);
-static	int	rowemit(Fill*, Seg**, Seg**, int, long, int, Emitfn*);
-static	void	covemit(Fill*, long, long);
-static	void	covflush(Fill*);
+static	void	cellscan(Fill*, Seg**, Seg*, int, int);
+static	void	bandflush(Fill*);
 
 static void
 fillemit(Fill *f, long left, long right)
@@ -181,7 +166,7 @@ _memfillpolysc(Memimage *dst, Point *vert, int nvert, int w, Memimage *src, Poin
 	f.sp = sp;
 	f.op = op;
 	f.iy = 0;
-	xscan(&f, seg, segtab, nvert, w, detail, fixshift, 0, fillemit);
+	xscan(&f, seg, segtab, nvert, w, detail, fixshift);
 	if(detail)
 		yscan(dst, seg, segtab, nvert, w, src, sp, fixshift, op);
 
@@ -271,99 +256,16 @@ coherent(Seg **seg, Seg **ep, Seg **next, long y, long maxy, int fixshift)
 	return n > 0? n: 0;
 }
 
-/*
- * A whole pixel row at once, for a run the active edge list is
- * coherent across.  Which edges pair up into spans follows from the
- * order of the list and the direction of each edge, and a run is
- * exactly the stretch over which neither changes, so the winding is
- * walked once here instead of once for each of the sixteen sub-rows.
- * The two edges of a pair are then stepped together, and the ones
- * between them -- crossings inside a span, which no span end falls on
- * -- stepped alongside.
- *
- * The spans handed to emit are the same spans in a different order:
- * all the sub-rows of one span before the next span, rather than all
- * the spans of one sub-row before the next sub-row.  They all fall in
- * the one pixel row, so the coverage being accumulated is the same.
- */
-static int
-rowemit(Fill *f, Seg **seg, Seg **ep, int wind, long iy, int ysub, Emitfn *emit)
-{
-	Seg **p, **q, **r, *sl, *sr;
-	long x, x2;
-	int cnt, k;
-
-	f->iy = iy;
-	for(p = seg; p < ep; p = q+1) {
-		cnt = p[0]->d;
-		q = p;
-		do {
-			if(++q == ep) {
-				print("xscan: fill to infinity");
-				return 0;
-			}
-			cnt += q[0]->d;
-		} while((cnt&wind) != 0);
-
-		for(r = p+1; r < q; r++) {
-			sl = *r;
-			for(k = 0; k < ysub; k++) {
-				sl->z += sl->dz;
-				sl->zerr += sl->dzrem;
-				if(sl->zerr >= sl->den) {
-					sl->z++;
-					sl->zerr -= sl->den;
-				}
-			}
-		}
-
-		sl = p[0];
-		sr = q[0];
-		for(k = 0; k < ysub; k++) {
-			sl->z += sl->dz;
-			sl->zerr += sl->dzrem;
-			if(sl->zerr >= sl->den) {
-				sl->z++;
-				sl->zerr -= sl->den;
-			}
-			sr->z += sr->dz;
-			sr->zerr += sr->dzrem;
-			if(sr->zerr >= sr->den) {
-				sr->z++;
-				sr->zerr -= sr->den;
-			}
-			x = sl->z;
-			x2 = sr->z;
-			/*
-			 * The list is sorted, so a span starting past the
-			 * right clip means every later one does too; testing
-			 * each is the same answer as the per-sub-row scan's
-			 * giving up on the row.
-			 */
-			if(x >= f->xhi || x2 <= f->xlo)
-				continue;
-			if(x < f->xlo)
-				x = f->xlo;
-			if(x2 > f->xhi)
-				x2 = f->xhi;
-			(*emit)(f, x, x2);
-		}
-	}
-	return 1;
-}
-
 static void
-xscan(Fill *f, Seg **seg, Seg *segtab, int nseg, int wind, int detail, int fixshift, int ysup, Emitfn *emit)
+xscan(Fill *f, Seg **seg, Seg *segtab, int nseg, int wind, int detail, int fixshift)
 {
 	long y, maxy, x, x2, xerr, xden, onehalf;
 	Seg **ep, **next, **p, **q, *s;
-	long n, i, iy, cnt, ix, ix2, minx, maxx, run, nsub;
-	int ysub;
+	long n, i, iy, cnt, ix, ix2, minx, maxx, run;
 	Rectangle clipr;
 	Point pt;
 
 	clipr = f->dst->clipr;
-	ysub = ysup? 1<<ysup: 0;
 
 	for(i=0, s=segtab, p=seg; i<nseg; i++, s++) {
 		*p = s;
@@ -394,35 +296,16 @@ xscan(Fill *f, Seg **seg, Seg *segtab, int nseg, int wind, int detail, int fixsh
 	maxx = clipr.max.x;
 
 	y = seg[0]->p0.y;
-	if(y < (clipr.min.y << (fixshift+ysup)))
-		y = clipr.min.y << (fixshift+ysup);
+	if(y < (clipr.min.y << fixshift))
+		y = clipr.min.y << fixshift;
 	iy = (y + onehalf) >> fixshift;
 	y = (iy << fixshift) + onehalf;
-	maxy = clipr.max.y << (fixshift+ysup);
+	maxy = clipr.max.y << fixshift;
 
 	ep = next = seg;
 	run = 0;
 
 	while(y<maxy) {
-		/*
-		 * As much of this pixel row as the run reaches: all of
-		 * those sub-rows need only stepping, and the run bounds
-		 * itself by the bottom of the clip, so they are all in it.
-		 */
-		if(ysub != 0 && run > 1) {
-			nsub = ysub - (iy & (ysub-1));	/* left in this row */
-			if(nsub > run)
-				nsub = run;
-			if(nsub > 1) {
-				if(rowemit(f, seg, ep, wind, iy>>ysup, nsub,
-					emit) == 0)
-					return;
-				run -= nsub;
-				y += nsub << fixshift;
-				iy += nsub;
-				continue;
-			}
-		}
 		if(run > 0) {
 			/* nothing can have changed: step and go */
 			run--;
@@ -484,16 +367,11 @@ xscan(Fill *f, Seg **seg, Seg *segtab, int nseg, int wind, int detail, int fixsh
 			x = p[0]->z;
 			xerr = p[0]->zerr;
 			xden = p[0]->den;
-			if(ysup){
-				if(x >= f->xhi)
-					break;
-			}else{
-				ix = (x + onehalf) >> fixshift;
-				if(ix >= maxx)
-					break;
-				if(ix < minx)
-					ix = minx;
-			}
+			ix = (x + onehalf) >> fixshift;
+			if(ix >= maxx)
+				break;
+			if(ix < minx)
+				ix = minx;
 			cnt += p[0]->d;
 			p++;
 			for(;;) {
@@ -507,17 +385,6 @@ xscan(Fill *f, Seg **seg, Seg *segtab, int nseg, int wind, int detail, int fixsh
 				p++;
 			}
 			x2 = p[0]->z;
-			if(ysup){
-				if(x2 <= f->xlo)
-					continue;
-				if(x < f->xlo)
-					x = f->xlo;
-				if(x2 > f->xhi)
-					x2 = f->xhi;
-				f->iy = iy >> ysup;
-				(*emit)(f, x, x2);
-				continue;
-			}
 			ix2 = (x2 + onehalf) >> fixshift;
 			if(ix2 <= minx)
 				continue;
@@ -530,7 +397,7 @@ xscan(Fill *f, Seg **seg, Seg *segtab, int nseg, int wind, int detail, int fixsh
 				ix2 = ix+1;
 			}
 			f->iy = iy;
-			(*emit)(f, ix, ix2);
+			fillemit(f, ix, ix2);
 		}
 		y += (1<<fixshift);
 		iy++;
@@ -750,58 +617,6 @@ zcompare(void *a, void *b)
 }
 
 /*
- * Antialiasing.  The polygon is scanned at Ysub sub-rows to the pixel
- * row, and each span contributes to the two pixels its ends fall in
- * the fraction of them it actually covers, so a pixel's coverage is
- * exact horizontally and quantised to Ysub vertically.  A pixel row of
- * coverage is accumulated, turned into a GREY8 mask and drawn through
- * in one memdraw -- the same thing an antialiased font does, and the
- * reason no compositing code is needed here.
- *
- * The mask is a single row, so the memory is O(width) however big the
- * polygon is, and the number of memdraw calls is no more than the
- * aliased code's one per span.
- *
- * The pixels between a span's two ends are wholly covered, and there
- * are sixteen spans to a pixel row, so adding a whole pixel's worth to
- * each of them was where a filled shape's time went.  Instead run[]
- * counts the spans that begin and end at each pixel, so that a run
- * costs one increment and one decrement however long it is, and
- * covflush recovers how many of them cover a pixel with a running sum
- * along the row it has to walk anyway.  Those are the same additions
- * in a different order, so the mask comes out unchanged.
- */
-static void
-covemit(Fill *f, long x, long x2)
-{
-	long i, j, lo, hi, one;
-
-	if(_memnoemit)
-		return;
-	if(f->iy != f->cy){
-		covflush(f);
-		f->cy = f->iy;
-	}
-	one = 1 << f->fixshift;
-	lo = x - f->xlo;
-	hi = x2 - f->xlo;
-	i = lo >> f->fixshift;
-	j = hi >> f->fixshift;
-	if(i < f->lox)
-		f->lox = i;
-	if(j >= f->hix)
-		f->hix = j+1;
-	if(i == j){
-		f->cov[i] += hi - lo;
-		return;
-	}
-	f->cov[i] += one - (lo & (one-1));
-	f->cov[j] += hi & (one-1);
-	f->run[i+1]++;
-	f->run[j]--;
-}
-
-/*
  * Draw the rows gathered in cim, in one call.  A draw costs about a
  * microsecond and a half of setting up whatever its size -- clipping,
  * the source colour, choosing a sub-drawing routine -- and for the
@@ -834,32 +649,224 @@ bandflush(Fill *f)
 }
 
 /*
- * Turn this row's coverage into the band's next row of mask.  Rows
+ * Antialiasing, by accumulating cells.  Each edge deposits into every
+ * pixel of every row it crosses the exact signed area it cuts off
+ * there, and the signed height it carries past it; a running sum along
+ * the row then hands each pixel its winding number and its fractional
+ * coverage in the same number.  One pass over the edges, exact
+ * coverage, and no supersampling.
+ *
+ * Within one pixel row an edge is a straight segment, so the area it
+ * cuts off a pixel is a trapezoid, which is the mean of its two x
+ * positions measured against the pixel's right edge.  Depositing
+ * d*(2*one - fx) at that pixel and d*fx at the next -- d being the
+ * height crossed and fx the sum of the two x fractions -- makes the
+ * running sum come out as the area inside the pixel and the whole
+ * height beyond it.  So a wholly covered pixel accumulates
+ * Full = 2*one*one, and both fill rules read straight off the sum:
+ * nonzero takes its absolute value, alternate folds it about Full.
+ *
+ * A row of coverage becomes a GREY8 mask and is drawn through in one
+ * memdraw, as the supersampling scanner's did, so there is still no
+ * compositing code here.
+ */
+
+/*
+ * The area and height an edge cuts off pixel x.  It reaches the pixel
+ * after it too, which is why there are w+2 cells and not w.
+ *
+ * One edge leaves at most 2*one*one in a cell, so a long holds the
+ * contributions of a thousand edges crossing the same pixel on the
+ * same row; a figure that degenerate would overflow.
+ */
+static void
+celldrop(Fill *f, long x, long dy, long fx)
+{
+	if(x < f->lox)
+		f->lox = x;
+	if(x+1 >= f->hix)
+		f->hix = x+2;
+	f->cell[x] += dy*((2<<f->fixshift) - fx);
+	f->cell[x+1] += dy*fx;
+}
+
+/*
+ * A segment of an edge that stays within one pixel row and within the
+ * cells, from xa at the top to xb at the bottom, crossing dy of
+ * height in the direction dir.  It is monotonic in x, so it is cut at
+ * each pixel boundary it passes and each piece gets the share of the
+ * height its share of the width earns -- by a remainder DDA, so that
+ * the pieces add up to exactly dy.
+ */
+static void
+cellrow(Fill *f, long xa, long xb, long dy, int dir)
+{
+	long one, fx1, fx2, ex1, ex2, dx, first, d, lift, rem, mod, p, dyall;
+	int incr;
+
+	one = 1 << f->fixshift;
+	dyall = dy;
+	ex1 = xa >> f->fixshift;
+	ex2 = xb >> f->fixshift;
+	fx1 = xa - (ex1 << f->fixshift);
+	fx2 = xb - (ex2 << f->fixshift);
+
+	if(ex1 == ex2){
+		celldrop(f, ex1, dir*dy, fx1 + fx2);
+		return;
+	}
+	if(xb > xa){
+		first = one;
+		incr = 1;
+		dx = xb - xa;
+	}else{
+		first = 0;
+		incr = -1;
+		dx = xa - xb;
+	}
+
+	p = dy*(first - fx1)*incr;		/* out to the first boundary */
+	d = p/dx;
+	mod = p%dx;
+	celldrop(f, ex1, dir*d, fx1 + first);
+	dy -= d;
+	ex1 += incr;
+
+	if(ex1 != ex2){
+		p = dyall*one;			/* a whole pixel of width */
+		lift = p/dx;
+		rem = p%dx;
+		while(ex1 != ex2){
+			d = lift;
+			mod += rem;
+			if(mod >= dx){
+				mod -= dx;
+				d++;
+			}
+			celldrop(f, ex1, dir*d, one);
+			dy -= d;
+			ex1 += incr;
+		}
+	}
+	celldrop(f, ex2, dir*dy, fx2 + one - first);
+}
+
+/*
+ * The same, clipped in x.  An edge outside the cells keeps its height
+ * and loses its area, at whichever end it went out; an edge that
+ * straddles is cut where it crosses and its outside piece treated
+ * that way.  The height has to be kept even where nothing can come of
+ * it, because the running sum along a row relies on the heights of a
+ * closed contour cancelling out, and it is what says how far right
+ * the sum has to be carried: a shape whose right side is a thousand
+ * pixels off the image still covers every pixel of it.
+ */
+static void
+cellclip(Fill *f, long xa, long xb, long dy, int dir)
+{
+	long d, dx;
+
+	if(xa <= 0 && xb <= 0){
+		celldrop(f, 0, dir*dy, 0);
+		return;
+	}
+	if(xa >= f->xw && xb >= f->xw){
+		celldrop(f, f->w, dir*dy, 0);
+		return;
+	}
+	/*
+	 * A nearly horizontal edge can run out of both ends of one row,
+	 * so the width has to be taken again after the first cut, and
+	 * the product needs a vlong: x reaches far outside the image
+	 * while the height of a row never exceeds one pixel.
+	 */
+	if(xa < 0 || xb < 0){
+		dx = xa < xb? xb - xa: xa - xb;
+		d = (vlong)dy*(xa < 0? -xa: -xb)/dx;
+		celldrop(f, 0, dir*d, 0);
+		dy -= d;
+		if(xa < 0)
+			xa = 0;
+		else
+			xb = 0;
+	}
+	if(xa > f->xw || xb > f->xw){
+		dx = xa < xb? xb - xa: xa - xb;
+		d = (vlong)dy*((xa > f->xw? xa: xb) - f->xw)/dx;
+		celldrop(f, f->w, dir*d, 0);
+		dy -= d;
+		if(xa > f->xw)
+			xa = f->xw;
+		else
+			xb = f->xw;
+	}
+	if(dy > 0)
+		cellrow(f, xa, xb, dy, dir);
+}
+
+/*
+ * What the edge s leaves in the pixel row [ytop, ybot).  z is its x
+ * where the row begins and zn where it ends, stepped by the same DDA
+ * the aliased scanner uses; a row the edge starts or stops inside
+ * needs no division, because the point it starts or stops at is one
+ * end of the edge and is already known exactly.
+ */
+static void
+celledge(Fill *f, Seg *s, long ytop, long ybot, long z, long zn)
+{
+	long y0, y1, xa, xb;
+
+	if(_memnoemit)
+		return;
+	y0 = ytop;
+	xa = z;
+	if(s->p0.y > y0){
+		y0 = s->p0.y;
+		xa = s->p0.x - f->xlo;
+	}
+	y1 = ybot;
+	xb = zn;
+	if(s->p1.y < y1){
+		y1 = s->p1.y;
+		xb = s->p1.x - f->xlo;
+	}
+	if(y0 < y1)
+		cellclip(f, xa, xb, y1 - y0, s->d);
+}
+
+/*
+ * Turn this row of cells into the band's next row of mask.  Rows
  * arrive in order but not always one after another, so the band is
  * zeroed when it starts and a row nothing touched stays zero.
  *
- * nrun is how many spans cover the pixel, which is the running sum of
- * run[]; a whole pixel's worth of coverage for each of them is what
- * covemit left for here to add.  Every increment run[] holds is
- * matched by a decrement at or before the last pixel any span reached,
- * so the sum comes back to zero by the end of the row and both arrays
- * are left clear for the next one.
+ * The running sum is the signed coverage: Full for each time the
+ * winding wraps, and the fraction of the pixel the edges left over.
+ * It comes back to zero by the end of the row, every contour being
+ * closed, so the cells are all left clear for the next row.
  */
 static void
-covflush(Fill *f)
+cellflush(Fill *f)
 {
-	long i, n, sh, one, nrun, end;
-	ushort *cov;
-	schar *run;
+	long i, n, end, full, sh, acc, c;
+	long *cell;
 	uchar *b;
 
 	if(f->lox >= f->hix)
 		return;
 	if(f->lox < 0)
 		f->lox = 0;
-	end = f->hix;			/* a span may end on w, the mask stops at it */
+	end = f->hix;			/* the cells reach two past the mask */
+	if(end > f->w+2)
+		end = f->w+2;
 	if(f->hix > f->w)
 		f->hix = f->w;
+	if(f->lox >= f->hix){		/* all of it off the right edge */
+		while(f->lox < end)
+			f->cell[f->lox++] = 0;
+		f->lox = f->w;
+		f->hix = 0;
+		return;
+	}
 	if(f->bandn > 0
 	&& (f->cy < f->bandy || f->cy - f->bandy >= f->nband))
 		bandflush(f);
@@ -875,26 +882,119 @@ covflush(Fill *f)
 		f->bandlox = f->lox;
 	if(f->hix > f->bandhix)
 		f->bandhix = f->hix;
-	one = 1 << f->fixshift;
-	sh = f->ysup + f->fixshift;
-	n = f->hix - f->lox;
-	cov = f->cov + f->lox;
-	run = f->run + f->lox;
+	sh = 2*f->fixshift + 1;
+	full = 1 << sh;
+	cell = f->cell + f->lox;
 	b = byteaddr(f->cim, Pt(f->lox, f->cy - f->bandy));
-	nrun = 0;
+	n = f->hix - f->lox;
+	acc = 0;
 	for(i = 0; i < n; i++){
-		nrun += run[i];
-		run[i] = 0;
-		b[i] = ((cov[i] + nrun*one)*255 + (1<<(sh-1))) >> sh;
-		cov[i] = 0;
+		acc += cell[i];
+		cell[i] = 0;
+		c = acc;
+		if(f->wind == 1){		/* alternate */
+			c &= 2*full - 1;
+			if(c > full)
+				c = 2*full - c;
+		}else{				/* nonzero */
+			if(c < 0)
+				c = -c;
+			if(c > full)
+				c = full;
+		}
+		b[i] = (c*255 + full/2) >> sh;
 	}
-	while(i < end - f->lox){		/* the pixel past the mask */
-		run[i] = 0;
-		cov[i] = 0;
+	while(i < end - f->lox){
+		cell[i] = 0;
 		i++;
 	}
 	f->lox = f->w;
 	f->hix = 0;
+}
+
+/*
+ * The scan.  Nothing here has to be sorted in x and no spans are
+ * paired up: a cell takes its edges' contributions in any order, so
+ * the active list is only ever a set, and an edge that lives and dies
+ * between two rows still lays down the sliver of ink it owns -- which
+ * a supersampling scanner, whose sub-rows can miss it entirely,
+ * cannot.
+ */
+static void
+cellscan(Fill *f, Seg **seg, Seg *segtab, int nseg, int fixshift)
+{
+	Seg **ep, **next, **p, **q, *s;
+	long i, n, iy, maxy, one, ytop, ybot, z;
+	Point pt;
+
+	one = 1 << fixshift;
+	for(i = 0, s = segtab, p = seg; i < nseg; i++, s++){
+		*p = s;
+		if(s->p0.y == s->p1.y)		/* no height, no ink */
+			continue;
+		if(s->p0.y > s->p1.y){
+			pt = s->p0;
+			s->p0 = s->p1;
+			s->p1 = pt;
+			s->d = -s->d;
+		}
+		s->num = s->p1.x - s->p0.x;
+		s->den = s->p1.y - s->p0.y;
+		s->dz = fdivmod((vlong)s->num << fixshift, s->den, &s->dzrem);
+		p++;
+	}
+	n = p-seg;
+	if(n == 0)
+		return;
+	*p = 0;
+	qsort(seg, n, sizeof(Seg*), ycompare);
+
+	iy = seg[0]->p0.y >> fixshift;
+	if(iy < f->dst->clipr.min.y)
+		iy = f->dst->clipr.min.y;
+	maxy = f->dst->clipr.max.y;
+	ep = next = seg;
+
+	while(iy < maxy){
+		ytop = iy << fixshift;
+		ybot = ytop + one;
+		for(q = p = seg; p < ep; p++)	/* keep what is still alive */
+			if(p[0]->p1.y > ytop)
+				*q++ = *p;
+		for(p = next; *p; p++){		/* start what reaches this row */
+			s = *p;
+			if(s->p0.y >= ybot)
+				break;
+			if(s->p1.y <= ytop)
+				continue;
+			s->z = s->p0.x - f->xlo + fdivmod(
+				(vlong)(ytop - s->p0.y)*s->num, s->den,
+				&s->zerr);
+			*q++ = s;
+		}
+		ep = q;
+		next = p;
+		if(ep == seg){
+			if(*next == 0)
+				break;
+			iy = next[0]->p0.y >> fixshift;
+			continue;
+		}
+		for(p = seg; p < ep; p++){
+			s = *p;
+			z = s->z;
+			s->z += s->dz;
+			s->zerr += s->dzrem;
+			if(s->zerr >= s->den){
+				s->z++;
+				s->zerr -= s->den;
+			}
+			celledge(f, s, ytop, ybot, z, s->z);
+		}
+		f->cy = iy;
+		cellflush(f);
+		iy++;
+	}
 }
 
 /*
@@ -962,7 +1062,14 @@ _memfillpolyaa(Memimage *dst, Point *vert, int *cont, int ncont, int wind, Memim
 	long xmin, xmax;
 	int i, j, k, n, nvert;
 
-	if(ncont <= 0 || fixshift < 1 || fixshift + Ysup > 15)
+	/*
+	 * The cells hold 2*one*one to a pixel and the fill rule reads
+	 * the winding straight off them, so only the two rules memdraw
+	 * documents are understood here; anything else falls back.
+	 */
+	if(ncont <= 0 || fixshift < 1 || 2*fixshift + 1 > 24)
+		return 0;
+	if(wind != ~0 && wind != 1)
 		return 0;
 	switch(_memaaop(dst, src, op)){
 	case Aanone:
@@ -985,9 +1092,9 @@ _memfillpolyaa(Memimage *dst, Point *vert, int *cont, int ncont, int wind, Memim
 	if(nvert <= 0)
 		return 1;
 	/*
-	 * y is about to be multiplied by Ysub, and the scan converter
-	 * keeps it in a long.  Anything this far outside the image is
-	 * better off drawn by the aliased code than wrapped around.
+	 * The scan converter keeps coordinates in a long.  Anything this
+	 * far outside the image is better off drawn by the aliased code
+	 * than wrapped around.
 	 */
 	for(i = 0; i < nvert; i++)
 		if(vert[i].y > (1<<26) || vert[i].y < -(1<<26)
@@ -1013,7 +1120,6 @@ _memfillpolyaa(Memimage *dst, Point *vert, int *cont, int ncont, int wind, Memim
 		if(n <= 0)
 			continue;
 		p0 = vert[k+n-1];
-		p0.y <<= Ysup;
 		for(j = 0; j < n; j++){
 			segtab[k+j].p0 = p0;
 			p0 = vert[k+j];
@@ -1021,7 +1127,6 @@ _memfillpolyaa(Memimage *dst, Point *vert, int *cont, int ncont, int wind, Memim
 				xmin = p0.x;
 			if(p0.x > xmax)
 				xmax = p0.x;
-			p0.y <<= Ysup;
 			segtab[k+j].p1 = p0;
 			segtab[k+j].d = 1;
 		}
@@ -1048,16 +1153,14 @@ _memfillpolyaa(Memimage *dst, Point *vert, int *cont, int ncont, int wind, Memim
 	f.op = op;
 	f.x0 = xmin;
 	f.w = xmax - xmin;
+	f.wind = wind;
 	f.fixshift = fixshift;
-	f.ysup = Ysup;
 	f.xlo = (long)xmin << fixshift;
-	f.xhi = (long)xmax << fixshift;
+	f.xw = (long)f.w << fixshift;
 	f.lox = f.w;
 	f.hix = 0;
 	f.cy = r.min.y - 1;
-	/* cov and run in one allocation; a byte array needs no alignment */
-	f.cov = mallocz((f.w+1)*(sizeof(ushort)+1), 1);
-	f.run = f.cov != nil? (schar*)(f.cov + f.w+1): nil;
+	f.cell = mallocz((f.w+2)*sizeof(long), 1);
 	/* as many rows as fit in a couple of pages, to bound the buffer */
 	f.nband = 8192/f.w;
 	if(f.nband < 1)
@@ -1065,8 +1168,8 @@ _memfillpolyaa(Memimage *dst, Point *vert, int *cont, int ncont, int wind, Memim
 	else if(f.nband > 32)
 		f.nband = 32;
 	f.cim = allocmemimage(Rect(0, 0, f.w, f.nband), GREY8);
-	if(f.cov == nil || f.cim == nil){
-		free(f.cov);
+	if(f.cell == nil || f.cim == nil){
+		free(f.cell);
 		if(f.cim != nil)
 			freememimage(f.cim);
 		free(seg);
@@ -1074,12 +1177,11 @@ _memfillpolyaa(Memimage *dst, Point *vert, int *cont, int ncont, int wind, Memim
 		return 0;
 	}
 
-	xscan(&f, seg, segtab, nvert, wind, 0, fixshift, Ysup, covemit);
-	covflush(&f);
+	cellscan(&f, seg, segtab, nvert, fixshift);
 	bandflush(&f);
 
 	freememimage(f.cim);
-	free(f.cov);
+	free(f.cell);
 	free(seg);
 	free(segtab);
 	return 1;
