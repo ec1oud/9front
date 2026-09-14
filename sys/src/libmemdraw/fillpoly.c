@@ -51,7 +51,11 @@ struct Fill
 	int		iy;		/* row the current span is on */
 
 	/* the rest is antialiasing only */
-	Memimage	*cim;		/* one GREY8 row of coverage */
+	Memimage	*cim;		/* GREY8 coverage, nband rows of it */
+	int		nband;		/* rows it holds */
+	int		bandy;		/* which row cim's first row is */
+	int		bandn;		/* rows of it in use */
+	int		bandlox, bandhix;	/* their union, in cim's x */
 	ushort		*cov;		/* w+1 of them; a span may end on w */
 	int		x0;		/* cov[0] is the pixel at dst x0 */
 	int		w;
@@ -665,13 +669,44 @@ veccovemit(Fill *f, long x, long x2)
 		c[j] += frac;
 }
 
+/*
+ * Draw the rows gathered in cim, in one call.  A draw costs about a
+ * microsecond and a half of setting up whatever its size -- clipping,
+ * the source colour, choosing a sub-drawing routine -- and for the
+ * twenty-odd pixels in one row of a stroke that is most of the work.
+ * A shape's rows are contiguous and do not overlap each other, so
+ * gathering them changes nothing about what is drawn.
+ */
+static void
+bandflush(Fill *f)
+{
+	Rectangle r;
+	Point p;
+
+	if(f->bandn > 0 && f->bandlox < f->bandhix){
+		r.min.x = f->x0 + f->bandlox;
+		r.min.y = f->bandy;
+		r.max.x = f->x0 + f->bandhix;
+		r.max.y = f->bandy + f->bandn;
+		p = f->sp;
+		p.x += r.min.x;
+		p.y += r.min.y;
+		memdraw(f->dst, r, f->src, p, f->cim, Pt(f->bandlox, 0),
+			f->op);
+	}
+	f->bandn = 0;
+}
+
+/*
+ * Turn this row's coverage into the band's next row of mask.  Rows
+ * arrive in order but not always one after another, so the band is
+ * zeroed when it starts and a row nothing touched stays zero.
+ */
 static void
 covflush(Fill *f)
 {
 	long i, n, sh;
 	uchar *b;
-	Rectangle r;
-	Point p;
 
 	if(f->lox >= f->hix)
 		return;
@@ -679,21 +714,28 @@ covflush(Fill *f)
 		f->lox = 0;
 	if(f->hix > f->w)
 		f->hix = f->w;
+	if(f->bandn > 0
+	&& (f->cy < f->bandy || f->cy - f->bandy >= f->nband))
+		bandflush(f);
+	if(f->bandn == 0){
+		memset(byteaddr(f->cim, ZP), 0,
+			f->cim->width*sizeof(ulong)*f->nband);
+		f->bandy = f->cy;
+		f->bandlox = f->w;
+		f->bandhix = 0;
+	}
+	f->bandn = f->cy - f->bandy + 1;
+	if(f->lox < f->bandlox)
+		f->bandlox = f->lox;
+	if(f->hix > f->bandhix)
+		f->bandhix = f->hix;
 	sh = f->ysup + f->fixshift;
 	n = f->hix - f->lox;
-	b = byteaddr(f->cim, Pt(f->lox, 0));
+	b = byteaddr(f->cim, Pt(f->lox, f->cy - f->bandy));
 	for(i = 0; i < n; i++){
 		b[i] = (f->cov[f->lox+i]*255 + (1<<(sh-1))) >> sh;
 		f->cov[f->lox+i] = 0;
 	}
-	r.min.x = f->x0 + f->lox;
-	r.min.y = f->cy;
-	r.max.x = f->x0 + f->hix;
-	r.max.y = f->cy + 1;
-	p = f->sp;
-	p.x += r.min.x;
-	p.y += r.min.y;
-	memdraw(f->dst, r, f->src, p, f->cim, Pt(f->lox, 0), f->op);
 	f->lox = f->w;
 	f->hix = 0;
 }
@@ -823,7 +865,13 @@ _memfillpolyaa(Memimage *dst, Point *vert, int *cont, int ncont, int wind, Memim
 	f.hix = 0;
 	f.cy = r.min.y - 1;
 	f.cov = mallocz((f.w+1)*sizeof(ushort), 1);
-	f.cim = allocmemimage(Rect(0, 0, f.w, 1), GREY8);
+	/* as many rows as fit in a couple of pages, to bound the buffer */
+	f.nband = 8192/f.w;
+	if(f.nband < 1)
+		f.nband = 1;
+	else if(f.nband > 32)
+		f.nband = 32;
+	f.cim = allocmemimage(Rect(0, 0, f.w, f.nband), GREY8);
 	if(f.cov == nil || f.cim == nil){
 		free(f.cov);
 		if(f.cim != nil)
@@ -836,6 +884,7 @@ _memfillpolyaa(Memimage *dst, Point *vert, int *cont, int ncont, int wind, Memim
 	xscan(&f, seg, segtab, nvert, wind, 0, fixshift, Ysup,
 		_memvecaddrun != nil? veccovemit: covemit);
 	covflush(&f);
+	bandflush(&f);
 
 	freememimage(f.cim);
 	free(f.cov);
