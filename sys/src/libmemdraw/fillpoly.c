@@ -76,6 +76,7 @@ static	int	xcompare(void*, void*);
 static	int	zcompare(void*, void*);
 static	void	xscan(Fill*, Seg**, Seg*, int, int, int, int, int, Emitfn*);
 static	void	yscan(Memimage*, Seg**, Seg*, int, int, Memimage*, Point, int, int);
+static	int	rowemit(Fill*, Seg**, Seg**, int, long, int, Emitfn*);
 static	void	covemit(Fill*, long, long);
 static	void	covflush(Fill*);
 
@@ -270,16 +271,99 @@ coherent(Seg **seg, Seg **ep, Seg **next, long y, long maxy, int fixshift)
 	return n > 0? n: 0;
 }
 
+/*
+ * A whole pixel row at once, for a run the active edge list is
+ * coherent across.  Which edges pair up into spans follows from the
+ * order of the list and the direction of each edge, and a run is
+ * exactly the stretch over which neither changes, so the winding is
+ * walked once here instead of once for each of the sixteen sub-rows.
+ * The two edges of a pair are then stepped together, and the ones
+ * between them -- crossings inside a span, which no span end falls on
+ * -- stepped alongside.
+ *
+ * The spans handed to emit are the same spans in a different order:
+ * all the sub-rows of one span before the next span, rather than all
+ * the spans of one sub-row before the next sub-row.  They all fall in
+ * the one pixel row, so the coverage being accumulated is the same.
+ */
+static int
+rowemit(Fill *f, Seg **seg, Seg **ep, int wind, long iy, int ysub, Emitfn *emit)
+{
+	Seg **p, **q, **r, *sl, *sr;
+	long x, x2;
+	int cnt, k;
+
+	f->iy = iy;
+	for(p = seg; p < ep; p = q+1) {
+		cnt = p[0]->d;
+		q = p;
+		do {
+			if(++q == ep) {
+				print("xscan: fill to infinity");
+				return 0;
+			}
+			cnt += q[0]->d;
+		} while((cnt&wind) != 0);
+
+		for(r = p+1; r < q; r++) {
+			sl = *r;
+			for(k = 0; k < ysub; k++) {
+				sl->z += sl->dz;
+				sl->zerr += sl->dzrem;
+				if(sl->zerr >= sl->den) {
+					sl->z++;
+					sl->zerr -= sl->den;
+				}
+			}
+		}
+
+		sl = p[0];
+		sr = q[0];
+		for(k = 0; k < ysub; k++) {
+			sl->z += sl->dz;
+			sl->zerr += sl->dzrem;
+			if(sl->zerr >= sl->den) {
+				sl->z++;
+				sl->zerr -= sl->den;
+			}
+			sr->z += sr->dz;
+			sr->zerr += sr->dzrem;
+			if(sr->zerr >= sr->den) {
+				sr->z++;
+				sr->zerr -= sr->den;
+			}
+			x = sl->z;
+			x2 = sr->z;
+			/*
+			 * The list is sorted, so a span starting past the
+			 * right clip means every later one does too; testing
+			 * each is the same answer as the per-sub-row scan's
+			 * giving up on the row.
+			 */
+			if(x >= f->xhi || x2 <= f->xlo)
+				continue;
+			if(x < f->xlo)
+				x = f->xlo;
+			if(x2 > f->xhi)
+				x2 = f->xhi;
+			(*emit)(f, x, x2);
+		}
+	}
+	return 1;
+}
+
 static void
 xscan(Fill *f, Seg **seg, Seg *segtab, int nseg, int wind, int detail, int fixshift, int ysup, Emitfn *emit)
 {
 	long y, maxy, x, x2, xerr, xden, onehalf;
 	Seg **ep, **next, **p, **q, *s;
-	long n, i, iy, cnt, ix, ix2, minx, maxx, run;
+	long n, i, iy, cnt, ix, ix2, minx, maxx, run, nsub;
+	int ysub;
 	Rectangle clipr;
 	Point pt;
 
 	clipr = f->dst->clipr;
+	ysub = ysup? 1<<ysup: 0;
 
 	for(i=0, s=segtab, p=seg; i<nseg; i++, s++) {
 		*p = s;
@@ -320,6 +404,25 @@ xscan(Fill *f, Seg **seg, Seg *segtab, int nseg, int wind, int detail, int fixsh
 	run = 0;
 
 	while(y<maxy) {
+		/*
+		 * As much of this pixel row as the run reaches: all of
+		 * those sub-rows need only stepping, and the run bounds
+		 * itself by the bottom of the clip, so they are all in it.
+		 */
+		if(ysub != 0 && run > 1) {
+			nsub = ysub - (iy & (ysub-1));	/* left in this row */
+			if(nsub > run)
+				nsub = run;
+			if(nsub > 1) {
+				if(rowemit(f, seg, ep, wind, iy>>ysup, nsub,
+					emit) == 0)
+					return;
+				run -= nsub;
+				y += nsub << fixshift;
+				iy += nsub;
+				continue;
+			}
+		}
 		if(run > 0) {
 			/* nothing can have changed: step and go */
 			run--;
