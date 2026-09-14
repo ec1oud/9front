@@ -116,17 +116,35 @@ step(State *s)
  * aliased code covers beyond a and b is not lost.  icossin's points
  * are ICOSSCALE long, so a*ic/2 is a*cos in the fixed point the
  * polygon filler is being given.
+ *
+ * A polygon *through* the ellipse lies inside it everywhere but at its
+ * vertices, and encloses too little area by four thirds of the
+ * sagitta: half a percent at the 36 sides a 20-pixel radius gets,
+ * which is half a percent too little ink and a boundary a tenth of a
+ * pixel inside where it belongs.  Pushing the vertices out by two
+ * thirds of the sagitta is the correction, to first order, and it
+ * costs no square root, which matters in the kernel.
+ *
+ * The sagitta is 1-cos(pi/k), and to the precision that matters that
+ * is pi^2/2k^2; 323396 is that times 65536.  It does need the
+ * sixteenth-bit scale: at ICOSSCALE the correction for 36 sides
+ * rounds to 2 parts in 1024 where it wants 2.6, and a third of the
+ * error comes straight back.
  */
 static int
 ellipsepoly(Point *pp, Point c, int a, int b, int k, int dir)
 {
-	int i, step, ic, is;
+	int i, step, ic, is, fac;
+	long ax, bx;
 
 	step = 360/k;
+	fac = 65536 + 2*(323396/(k*k))/3;
+	ax = ((vlong)a*(ICOSSCALE/2)*fac) >> 16;	/* in 1/ICOSSCALE px */
+	bx = ((vlong)b*(ICOSSCALE/2)*fac) >> 16;
 	for(i = 0; i < k; i++){
 		icossin(i*step, &ic, &is);
-		pp[i].x = c.x + a*ic/2;
-		pp[i].y = c.y + b*is/2;
+		pp[i].x = c.x + ax*ic/ICOSSCALE;
+		pp[i].y = c.y + bx*is/ICOSSCALE;
 	}
 	_memaawind(pp, k, dir);
 	return k;
