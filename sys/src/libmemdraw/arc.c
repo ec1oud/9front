@@ -121,6 +121,22 @@ memarc(Memimage *dst, Point c, int a, int b, int t, Memimage *src, Point sp, int
 		goto Return;
 	memfillcolor(mask, DTransparent);
 	memimagedraw(mask, rect, figure, rect.min, wedge, rect.min, S);
+	/*
+	 * An antialiased mask has to express the operator the same way
+	 * _memfillpolyaa does, or an arc and a stroke drawn side by side
+	 * with the same operator disagree about their edges.
+	 */
+	if(chan == GREY8)
+		switch(_memaaop(dst, src, op)){
+		case Aanothing:
+			goto Return;
+		case Aazero:
+			src = memblack;
+			/* fall through */
+		case Aasrc:
+			op = SoverD;
+			break;
+		}
 	c = subpt(c, dst->r.min);
 	memdraw(dst, dst->r, src, subpt(sp, c), mask, subpt(ZP, c), op);
 

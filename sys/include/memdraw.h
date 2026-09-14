@@ -142,6 +142,14 @@ extern void	memline(Memimage*, Point, Point, int, int, int, Memimage*, Point, in
 extern void	mempoly(Memimage*, Point*, int, int, int, int, Memimage*, Point, int, int);
 extern void	memfillpoly(Memimage*, Point*, int, int, Memimage*, Point, int, int);
 extern void	_memfillpolysc(Memimage*, Point*, int, int, Memimage*, Point, int, int, int);
+/* what an operator comes to when a coverage mask has to express it */
+enum {
+	Aanone,		/* it cannot: draw it aliased */
+	Aasrc,		/* paint the source */
+	Aazero,		/* paint zero */
+	Aanothing,	/* leave the destination alone */
+};
+extern int	_memaaop(Memimage*, Memimage*, int);
 extern int	_memaaok(Memimage*, Memimage*, int);
 extern int	_memfillpolyaa(Memimage*, Point*, int*, int, int, Memimage*, Point, int, int);
 extern int	_memstrokeaa(Memimage*, Point*, int, int, int, int, Memimage*, Point, Rectangle, int);

@@ -741,24 +741,48 @@ covflush(Fill *f)
 }
 
 /*
- * Cases where painting partial coverage would be worse than not
- * antialiasing at all.  Anything but SoverD gives a Porter-Duff answer
- * for the edge pixels that is right by the book and wrong on a screen;
- * S is allowed onto a greyscale image because that is how a coverage
- * mask is built up (memarc does it).
+ * Which of three things an operator comes to, so that a coverage mask
+ * can express it.
+ *
+ * Handing the mask to memdraw as the source's alpha is right for
+ * SoverD and wrong for the rest: it gives the edge pixels the answer
+ * that is correct by the book -- a half-covered pixel is composited
+ * with a half-transparent source -- and wrong on a screen, where what
+ * is wanted is the operator's own answer laid over the destination by
+ * how much of the pixel the shape covers.
+ *
+ * That is cheap to arrange, because when both the source and the
+ * destination are opaque the "source only" and "destination only"
+ * regions of every Porter-Duff operator are empty, and each operator
+ * comes to painting the source, painting zero, or leaving the pixel
+ * alone -- whatever is underneath.  So each is an ordinary SoverD
+ * blend of a colour that does not depend on the destination, which is
+ * exactly what the antialiased path already does well.
+ *
+ * With alpha in either image the answer does depend on the
+ * destination, and there is nothing for it but to draw aliased.
  */
+int
+_memaaop(Memimage *dst, Memimage *src, int op)
+{
+	if(dst->depth < 8 || dst->chan == CMAP8)
+		return Aanone;
+	if((src->flags | dst->flags) & Falpha)
+		return Aanone;
+	switch(op){
+	case S: case SinD: case SatopD: case SoverD:
+		return Aasrc;
+	case Clear: case SoutD: case DoutS: case SxorD:
+		return Aazero;
+	default:		/* D, DinS, DoverS, DatopS: the destination */
+		return Aanothing;
+	}
+}
+
 int
 _memaaok(Memimage *dst, Memimage *src, int op)
 {
-	if(dst->depth < 8 || dst->chan == CMAP8)
-		return 0;
-	if(src->flags & Falpha)
-		return 0;
-	if(op == SoverD)
-		return 1;
-	if(op == S && dst->chan == GREY8)
-		return 1;
-	return 0;
+	return _memaaop(dst, src, op) != Aanone;
 }
 
 /*
@@ -783,8 +807,18 @@ _memfillpolyaa(Memimage *dst, Point *vert, int *cont, int ncont, int wind, Memim
 
 	if(ncont <= 0 || fixshift < 1 || fixshift + Ysup > 15)
 		return 0;
-	if(!_memaaok(dst, src, op))
+	switch(_memaaop(dst, src, op)){
+	case Aanone:
 		return 0;
+	case Aanothing:
+		return 1;		/* the destination, which it already is */
+	case Aazero:
+		src = memblack;		/* zero, and opaque where it covers */
+		/* fall through */
+	default:
+		op = SoverD;
+		break;
+	}
 	nvert = 0;
 	for(i = 0; i < ncont; i++){
 		if(cont[i] < 0)
