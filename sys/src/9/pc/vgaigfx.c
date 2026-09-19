@@ -13,11 +13,53 @@
 #include <cursor.h>
 #include "screen.h"
 
+/*
+ * gen8 and later (broadwell onwards) use 8 byte gtt entries,
+ * gen6/gen7 (sandy bridge .. haswell) use 4 byte ones.
+ */
+static int
+igfxwidegtt(Pcidev *pci)
+{
+	switch(pci->did){
+	case 0x1616:	/* Broadwell HD 5500 */
+	case 0x3185:	/* Gemini Lake UHD 600 */
+		return 1;
+	}
+	return 0;
+}
+
+/*
+ * map one page of main memory at graphics address i<<12.
+ * bit 0 is present, bit 1 is writeable: the kernel pokes both the
+ * cursor image and the framebuffer through the aperture.
+ */
+static void
+igfxgttmap(Pcidev *pci, void *mmio, int i, uintptr pa)
+{
+	u32int *gtt;
+
+	gtt = (u32int*)((uchar*)mmio + pci->mem[0].size/2);
+	if(igfxwidegtt(pci)){
+		gtt[2*i] = (u32int)pa | 3;
+		gtt[2*i+1] = (u32int)((uvlong)pa >> 32);
+	} else {
+		/* pa bits 39:32 go in pte bits 11:4 */
+		gtt[i] = (u32int)pa | (u32int)((uvlong)pa >> 28 & 0xFF0) | 1;
+	}
+}
+
+static void
+igfxgttflush(void *mmio)
+{
+	*(u32int*)((uchar*)mmio + 0x2170) = 0;
+}
+
 static uintptr
 igfxcuralloc(Pcidev *pci, void *mmio, int apsize)
 {
-	int n;
-	u32int pa, *buf, *p, *e;
+	int n, i;
+	uintptr pa;
+	void *buf;
 
 	buf = mallocalign(64*64*4, BY2PG, 0, 0);
 	if(buf == nil){
@@ -25,11 +67,10 @@ igfxcuralloc(Pcidev *pci, void *mmio, int apsize)
 		return 0;
 	}
 	n = (apsize > 128*MB ? 128*1024 : apsize/1024) / 4 - 4;
-	p = (u32int*)((uchar*)mmio + pci->mem[0].size/2) + n;
-	*(u32int*)((uchar*)mmio + 0x2170) = 0;	/* flush write buffers */
-	for(e=p+4, pa=PADDR(buf); p<e; p++, pa+=1<<12)
-		*p = pa | 1;
-	*(u32int*)((uchar*)mmio + 0x2170) = 0;	/* flush write buffers */
+	igfxgttflush(mmio);
+	for(i=0, pa=PADDR(buf); i<4; i++, pa+=BY2PG)
+		igfxgttmap(pci, mmio, n+i, pa);
+	igfxgttflush(mmio);
 	return (uintptr)n << 12;
 }
 
