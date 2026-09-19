@@ -74,6 +74,71 @@ igfxcuralloc(Pcidev *pci, void *mmio, int apsize)
 	return (uintptr)n << 12;
 }
 
+/*
+ * The framebuffer sits at the bottom of the aperture, which firmware
+ * maps to the graphics stolen memory.  The bios keeps the top of stolen
+ * memory for itself (pavp and friends) and the memory controller quietly
+ * drops cpu writes to it, so on a large screen the last rows of the
+ * framebuffer never change -- 3840x2160x32 wants 32400K but a 32MB
+ * stolen region with 1MB reserved only lets us write the first 31744K.
+ *
+ * Find the pages we cannot write and point their gtt entries at ordinary
+ * memory instead.  Pages fixed up by an earlier mode set test as writeable
+ * and are left alone, so this is safe to repeat.
+ */
+static void
+igfxfixgtt(VGAscr *scr)
+{
+	enum { Chunk = 64 };	/* pages per allocation */
+	int i, np, nbad, nleft, first;
+	u32int *p, o, v;
+	uchar *buf;
+	uintptr pa;
+
+	if(scr->mmio == nil || scr->vaddr == nil || scr->pci == nil || scr->apsize == 0)
+		return;
+	np = (scr->pitch * scr->height + BY2PG-1) / BY2PG;
+	if(np > scr->apsize / BY2PG)
+		np = scr->apsize / BY2PG;
+
+	buf = nil;
+	nleft = 0;
+	nbad = 0;
+	first = np;
+	for(i = 0; i < np; i++){
+		p = (u32int*)((uchar*)scr->vaddr + i*BY2PG);
+		o = *p;
+		*p = ~o;
+		coherence();
+		v = *p;
+		*p = o;			/* dropped too if the page is read only */
+		if(v == ~o)		/* writeable, leave it be */
+			continue;
+		if(nleft == 0){
+			buf = mallocalign(Chunk*BY2PG, BY2PG, 0, 0);
+			if(buf == nil){
+				print("igfx: no memory to remap framebuffer\n");
+				break;
+			}
+			nleft = Chunk;
+		}
+		pa = PADDR(buf);
+		igfxgttmap(scr->pci, scr->mmio, i, pa);
+		buf += BY2PG;
+		nleft--;
+		nbad++;
+		if(i < first)
+			first = i;
+	}
+	if(nbad > 0){
+		igfxgttflush(scr->mmio);
+		/* the pages we just mapped hold junk; the rest is about to be redrawn */
+		memset((uchar*)scr->vaddr + first*BY2PG, 0, (np - first)*BY2PG);
+		print("igfx: remapped %d framebuffer pages past the end of usable stolen memory\n",
+			nbad);
+	}
+}
+
 static void
 igfxenable(VGAscr* scr)
 {
@@ -135,6 +200,7 @@ igfxblank(VGAscr *scr, int blank)
 static void
 igfxdrawinit(VGAscr *scr)
 {
+	igfxfixgtt(scr);
 	scr->blank = igfxblank;
 }
 
