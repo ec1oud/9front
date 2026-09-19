@@ -820,13 +820,6 @@ drawclientop(Client *cl, int *aa)
 	return op & ~Aliased;
 }
 
-/*
- * Architecture code sets this if it has a vector unit; see
- * libmemdraw's fillpoly.c.  vecaddrun remembers it while it is off.
- */
-extern void	(*_memvecaddrun)(ushort*, usize, usize);
-static void	(*vecaddrun)(ushort*, usize, usize);
-
 static long
 drawctlwrite(void *a, long n)
 {
@@ -848,15 +841,7 @@ drawctlwrite(void *a, long n)
 	dlock();
 	if(strcmp(f[0], "antialias") == 0)
 		sdraw.antialias = on;
-	else if(strcmp(f[0], "vector") == 0){
-		/*
-		 * Only to be able to measure it: there is nothing to choose
-		 * here, the vector unit is simply faster.
-		 */
-		if(_memvecaddrun != nil)
-			vecaddrun = _memvecaddrun;
-		_memvecaddrun = on? vecaddrun: nil;
-	} else {
+	else {
 		dunlock();
 		error(Ebadarg);
 	}
@@ -1206,9 +1191,8 @@ drawread(Chan *c, void *a, long n, vlong off)
 	if(QID(c->qid) == Qwinname)
 		return readstr(off, a, n, screenname);
 	if(QID(c->qid) == Qdrawctl){
-		snprint(buf, sizeof buf, "antialias %s\nvector %s\n",
-			sdraw.antialias? "on": "off",
-			_memvecaddrun != nil? "on": "off");
+		snprint(buf, sizeof buf, "antialias %s\n",
+			sdraw.antialias? "on": "off");
 		return readstr(off, a, n, buf);
 	}
 
