@@ -132,6 +132,13 @@ igfxfixgtt(VGAscr *scr)
 	}
 	if(nbad > 0){
 		igfxgttflush(scr->mmio);
+		/*
+		 * the pages came from the pool, so they are cached write back
+		 * in the kernel map while we write them write combining through
+		 * the aperture.  drop any stale dirty lines before they can be
+		 * written back over the framebuffer.
+		 */
+		wbinvd();
 		/* the pages we just mapped hold junk; the rest is about to be redrawn */
 		memset((uchar*)scr->vaddr + first*BY2PG, 0, (np - first)*BY2PG);
 		print("igfx: remapped %d framebuffer pages past the end of usable stolen memory\n",
