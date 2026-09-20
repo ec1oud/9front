@@ -81,17 +81,24 @@ igfxcuralloc(Pcidev *pci, void *mmio, int apsize)
  * drops cpu writes to it, so on a large screen the last rows of the
  * framebuffer never change -- 3840x2160x32 wants 32400K but a 32MB
  * stolen region with 1MB reserved only lets us write the first 31744K.
+ * Past the end of stolen memory the entries may also be missing outright,
+ * or all point at one scratch page.
  *
- * Find the pages we cannot write and point their gtt entries at ordinary
- * memory instead.  Pages fixed up by an earlier mode set test as writeable
- * and are left alone, so this is safe to repeat.
+ * Write a distinct word into the first word of every page and read them
+ * all back.  A page that swallows the write, and all but the last of a
+ * set sharing one page, fail to read back what they were given; doing it
+ * in two passes is what catches the sharing, a page at a time would not.
+ * Point those at ordinary memory instead.  Every other page is left
+ * holding the word it started with, so a live screen survives the probe,
+ * and pages fixed up by an earlier mode set read back fine and are left
+ * alone -- this is safe to repeat.
  */
 static void
 igfxfixgtt(VGAscr *scr)
 {
 	enum { Chunk = 64 };	/* pages per allocation */
-	int i, np, nbad, nleft, first;
-	u32int *p, o, v;
+	int i, np, nbad, nleft;
+	u32int *p, *save;
 	uchar *buf;
 	uintptr pa;
 
@@ -100,26 +107,37 @@ igfxfixgtt(VGAscr *scr)
 	np = (scr->pitch * scr->height + BY2PG-1) / BY2PG;
 	if(np > scr->apsize / BY2PG)
 		np = scr->apsize / BY2PG;
+	if(np <= 0)
+		return;
+	save = malloc(np * sizeof(u32int));
+	if(save == nil){
+		print("igfx: no memory to probe framebuffer\n");
+		return;
+	}
+
+	for(i = 0; i < np; i++){
+		p = (u32int*)((uchar*)scr->vaddr + i*BY2PG);
+		save[i] = *p;
+		*p = 0xA5A50000 | i;
+	}
+	coherence();
 
 	buf = nil;
 	nleft = 0;
 	nbad = 0;
-	first = np;
 	for(i = 0; i < np; i++){
 		p = (u32int*)((uchar*)scr->vaddr + i*BY2PG);
-		o = *p;
-		*p = ~o;
-		coherence();
-		v = *p;
-		*p = o;			/* dropped too if the page is read only */
-		if(v == ~o)		/* writeable, leave it be */
+		if(*p == (0xA5A50000 | i)){
+			*p = save[i];	/* a page of its own; put it back */
 			continue;
+		}
 		if(nleft == 0){
 			buf = mallocalign(Chunk*BY2PG, BY2PG, 0, 0);
 			if(buf == nil){
 				print("igfx: no memory to remap framebuffer\n");
 				break;
 			}
+			memset(buf, 0, Chunk*BY2PG);
 			nleft = Chunk;
 		}
 		pa = PADDR(buf);
@@ -127,21 +145,20 @@ igfxfixgtt(VGAscr *scr)
 		buf += BY2PG;
 		nleft--;
 		nbad++;
-		if(i < first)
-			first = i;
 	}
+	free(save);
+
 	if(nbad > 0){
-		igfxgttflush(scr->mmio);
 		/*
-		 * the pages came from the pool, so they are cached write back
-		 * in the kernel map while we write them write combining through
-		 * the aperture.  drop any stale dirty lines before they can be
-		 * written back over the framebuffer.
+		 * The replacement pages are cached write back in the kernel
+		 * map while the aperture over them is write combining.  Get
+		 * the zeroes above out to memory, and drop the stale lines
+		 * the pool left, before either can be written back on top of
+		 * what we put through the aperture.
 		 */
 		wbinvd();
-		/* the pages we just mapped hold junk; the rest is about to be redrawn */
-		memset((uchar*)scr->vaddr + first*BY2PG, 0, (np - first)*BY2PG);
-		print("igfx: remapped %d framebuffer pages past the end of usable stolen memory\n",
+		igfxgttflush(scr->mmio);
+		print("igfx: remapped %d framebuffer pages the bios will not let us write\n",
 			nbad);
 	}
 }
