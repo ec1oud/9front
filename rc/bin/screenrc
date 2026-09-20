@@ -32,11 +32,18 @@ if(test -f /dev/vgactl || bind -a '#v' /dev >[2] /dev/null){
 		if(! ~ $"monitor ''){
 			@{
 				rfork n
+				# each headN is one attribute list, so flatten
+				# it: as a list it would look like several
+				# heads, each with a piece of the attributes
 				heads=()
-				if(~ $#head0 1)
-					heads=(-0 $head0)
-				for(h in $head1 $head2 $head3)
-					heads=($heads -H $h)
+				if(! ~ $#head0 0)
+					heads=(-0 $"head0)
+				if(! ~ $#head1 0)
+					heads=($heads -H $"head1)
+				if(! ~ $#head2 0)
+					heads=($heads -H $"head2)
+				if(! ~ $#head3 0)
+					heads=($heads -H $"head3)
 				# a machine told about its monitors wants
 				# noticing when they come and go
 				if(! ~ $#heads 0)
