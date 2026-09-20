@@ -154,8 +154,10 @@ struct Igfx {
 
 	int	npipe;
 	Pipe	pipe[4];
+	u32int	pipeused;	/* pipes handed out to heads this modeset */
 
 	Dpll	dpll[4];
+	u32int	dplltag[4];	/* what each pll was programmed to, 0 if free */
 	Pfit	pfit[3];
 
 	/* HSW */
@@ -789,11 +791,85 @@ getcref(Igfx *igfx, int x)
 	return 120*MHz;
 }
 
+/*
+ * A pipe and its plane go together, except that haswell's edp
+ * transcoder scans out through pipe a's plane, so the two of them
+ * cannot both be lit.
+ */
+static u32int
+pipemask(Igfx *igfx, int x)
+{
+	if(igfx->type == TypeHSW && (x == 0 || x == 3))
+		return 1<<0 | 1<<3;
+	return 1<<x;
+}
+
+/*
+ * Give a head the pipe it asks for if no other head has it, else the
+ * first one free.  Pipe 3 is the edp transcoder and drives nothing
+ * else, so it is never handed out as a spare.
+ */
+static int
+allocpipe(Igfx *igfx, int want)
+{
+	int x;
+
+	if(want >= 0 && want < igfx->npipe
+	&& (igfx->pipeused & pipemask(igfx, want)) == 0){
+		x = want;
+		goto Found;
+	}
+	for(x = 0; x < igfx->npipe; x++){
+		if(igfx->type == TypeHSW && x == 3)
+			continue;
+		if((igfx->pipeused & pipemask(igfx, x)) == 0)
+			goto Found;
+	}
+	return -1;
+Found:
+	igfx->pipeused |= pipemask(igfx, x);
+	return x;
+}
+
+/*
+ * A pll can feed several heads, but only at the one setting it is
+ * programmed for; tag is whatever decides that, so two heads share a
+ * pll when they agree on it.  Take the pll asked for if it is free or
+ * already carrying this tag, else the first that is.
+ */
+static Dpll*
+allocdpll(Igfx *igfx, int lo, int hi, int want, u32int tag)
+{
+	int x;
+
+	if(want >= lo && want <= hi
+	&& (igfx->dplltag[want] == 0 || igfx->dplltag[want] == tag)){
+		x = want;
+		goto Found;
+	}
+	for(x = lo; x <= hi; x++)
+		if(igfx->dplltag[x] == 0 || igfx->dplltag[x] == tag)
+			goto Found;
+	return nil;
+Found:
+	igfx->dplltag[x] = tag;
+	return &igfx->dpll[x];
+}
+
 static int
 initdpll(Igfx *igfx, int x, int freq, int port)
 {
 	int cref, m1, m2, n, n2, p1, p2, r2;
+	u32int v;
 	Dpll *dpll;
+
+	/*
+	 * Everything but haswell runs the displayport link at a fixed
+	 * rate and carries the pixel clock over it with the data m/n
+	 * dividers, so that is what its pll is programmed to.
+	 */
+	if(igfx->type != TypeHSW && port >= PortDPA)
+		freq = 270*MHz;
 
 	switch(igfx->type){
 	case TypeG45:
@@ -805,16 +881,8 @@ initdpll(Igfx *igfx, int x, int freq, int port)
 	case TypeILK:
 	case TypeSNB:
 	case TypeIVB:
-		/* transcoder dpll enable */
-		igfx->dpllsel[0].v |= 8<<(x*4);
 		/* program rawclock to 125MHz */
 		igfx->rawclkfreq.v = 125;
-
-		igfx->drefctl.v &= ~(3<<13);
-		igfx->drefctl.v &= ~(3<<11);
-		igfx->drefctl.v &= ~(3<<9);
-		igfx->drefctl.v &= ~(3<<7);
-		igfx->drefctl.v &= ~3;
 
 		if(port == PortLCD){
 			igfx->drefctl.v |= 2<<11;
@@ -823,13 +891,23 @@ initdpll(Igfx *igfx, int x, int freq, int port)
 			igfx->drefctl.v |= 2<<9;
 		}
 
+		dpll = allocdpll(igfx, 0, 1,
+			igfx->pipe[x].fdi->dpll - igfx->dpll, freq);
+		if(dpll == nil)
+			return -1;
+		igfx->pipe[x].fdi->dpll = dpll;
+
+		/* transcoder dpll select and enable */
+		igfx->dpllsel[0].v &= ~(1<<(x*4));
+		igfx->dpllsel[0].v |= (dpll - igfx->dpll)<<(x*4);
+		igfx->dpllsel[0].v |= 8<<(x*4);
+
 		/*
 		 * PLL Reference Input Select:
 		 * 000	DREFCLK		(default is 120 MHz) for DAC/HDMI/DVI/DP
 		 * 001	Super SSC	120MHz super-spread clock
 		 * 011	SSC		Spread spectrum input clock (120MHz default) for LVDS/DP
 		 */
-		dpll = igfx->pipe[x].fdi->dpll;
 		dpll->ctrl.v &= ~(7<<13);
 		dpll->ctrl.v |= (port == PortLCD ? 3 : 0) << 13;
 		break;
@@ -838,20 +916,24 @@ initdpll(Igfx *igfx, int x, int freq, int port)
 		igfx->pipe[x].clksel.v = port+1-PortDPA<<29;
 
 		if(igfx->dp[port-PortDPA].hdmi){
-			/* select port clock */
-			igfx->dpllsel[port-PortDPA].v = 1<<31;	/* WRPLL1 */
-			igfx->pipe[x].dpll = &igfx->dpll[1];
-
-			dpll = igfx->pipe[x].dpll;
-			/* enable pll */
-			dpll->ctrl.v = 1<<31;
-			/* LCPLL 2700 (non ssc) reference */
-			dpll->ctrl.v |= 3<<28;
-
+			/*
+			 * Hdmi needs a wrpll at the pixel clock.  Heads
+			 * whose clocks round to the same dividers get the
+			 * same one: that is the setting they would each
+			 * have programmed anyway, and there are only two.
+			 */
 			genwrpll(freq, &n2, &p1, &r2);
-			dpll->ctrl.v |= n2 << 16;
-			dpll->ctrl.v |= p1 << 8;
-			dpll->ctrl.v |= r2;
+			v = 1<<31		/* enable pll */
+				| 3<<28		/* LCPLL 2700 (non ssc) reference */
+				| n2<<16 | p1<<8 | r2;
+			if((dpll = allocdpll(igfx, 1, 2, 1, v)) == nil)
+				return -1;
+			igfx->pipe[x].dpll = dpll;
+
+			/* select port clock: 100 is WRPLL1, 101 is WRPLL2 */
+			igfx->dpllsel[port-PortDPA].v = 4+(dpll - &igfx->dpll[1]) << 29;
+
+			dpll->ctrl.v = v;
 		}else{
 			/* select port clock */
 			igfx->dpllsel[port-PortDPA].v = 1<<29;	/* LCPLL 1350 */
@@ -885,10 +967,6 @@ initdpll(Igfx *igfx, int x, int freq, int port)
 		if(genpll(freq, cref, p2, &m1, &m2, &n, &p1) < 0)
 			return -1;
 	} else {
-		/* generate 270MHz clock for displayport */
-		if(port >= PortDPA)
-			freq = 270*MHz;
-
 		p2 = 10;
 		if(freq > 270*MHz){
 			p2 >>= 1;
@@ -1089,21 +1167,22 @@ initpipe(Igfx *igfx, Pipe *p, Mode *m, int bpc, int port)
 	initdatalinkmn(p, m->frequency, 270*MHz, lanes, tu, 3*bpc);
 }
 
+static void inithead(Vga*, Ctlr*, Head*);
+
 static void
 init(Vga* vga, Ctlr* ctlr)
 {
-	int x, nl, port, bpc;
-	char *val;
+	int x, bypp;
 	Igfx *igfx;
-	Pipe *p;
-	Mode *m;
-	Reg *r;
 
-	m = vga->mode;
-	if(m->z != 32)
-		error("%s: unsupported color depth %d\n", ctlr->name, m->z);
+	if(vga->mode->z != 32)
+		error("%s: unsupported color depth %d\n", ctlr->name, vga->mode->z);
 
 	igfx = vga->private;
+
+	/* nothing is spoken for until the heads ask for it */
+	igfx->pipeused = 0;
+	memset(igfx->dplltag, 0, sizeof igfx->dplltag);
 
 	/* disable vga */
 	igfx->vgacntrl.v |= (1<<31);
@@ -1142,6 +1221,39 @@ init(Vga* vga, Ctlr* ctlr)
 		igfx->pipe[x].fdi->conf.v &= ~(1<<31);
 	}
 
+	/* the heads share the reference clock; each adds what it needs */
+	igfx->drefctl.v &= ~(3<<13) & ~(3<<11) & ~(3<<9) & ~(3<<7) & ~3;
+
+	/*
+	 * The planes all stride by the width of the screen they share,
+	 * which the hardware wants 64 byte aligned; widen the screen
+	 * to suit rather than leave a gap in it.
+	 */
+	bypp = vga->mode->z / 8;
+	vga->virtx = (vga->virtx*bypp + 63 & ~63) / bypp;
+
+	for(x = 0; x < vga->nhead; x++)
+		inithead(vga, ctlr, &vga->head[x]);
+
+	ctlr->flag |= Finit;
+}
+
+static void
+inithead(Vga* vga, Ctlr* ctlr, Head *h)
+{
+	int x, nl, port, bpc, bypp;
+	u32int off;
+	char *val;
+	Igfx *igfx;
+	Pipe *p;
+	Mode *m;
+	Reg *r;
+
+	igfx = vga->private;
+	m = h->mode;
+	if(m->z != vga->mode->z)
+		error("%s: every head needs the same color depth\n", ctlr->name);
+
 	if((val = dbattr(m->attr, "display")) != nil){
 		port = atoi(val)-1;
 	}else if(dbattr(m->attr, "lcd") != nil)
@@ -1158,6 +1270,10 @@ init(Vga* vga, Ctlr* ctlr)
 		error("%s: display #%d not supported\n", ctlr->name, port+1);
 		break;
 
+	Nopipe:
+		error("%s: no pipe left for display #%d\n", ctlr->name, port+1);
+		break;
+
 	case PortVGA:
 		if(igfx->type == TypeHSW)	/* unimplemented */
 			goto Badport;
@@ -1165,6 +1281,8 @@ init(Vga* vga, Ctlr* ctlr)
 			x = (igfx->adpa.v >> 30) & 1;
 		else
 			x = (igfx->adpa.v >> 29) & 3;
+		if((x = allocpipe(igfx, x)) < 0)
+			goto Nopipe;
 		igfx->adpa.v |= (1<<31);
 		if(igfx->type == TypeG45){
 			igfx->adpa.v &= ~(3<<10);	/* Monitor DPMS: on */
@@ -1185,6 +1303,8 @@ init(Vga* vga, Ctlr* ctlr)
 			x = (igfx->lvds.v >> 30) & 1;
 		else
 			x = (igfx->lvds.v >> 29) & 3;
+		if((x = allocpipe(igfx, x)) < 0)
+			goto Nopipe;
 		igfx->lvds.v |= (1<<31);
 		igfx->ppcontrol.v |= 5;
 
@@ -1211,8 +1331,16 @@ init(Vga* vga, Ctlr* ctlr)
 			goto Badport;
 		/* port enable */
 		r->v |= 1<<31;
-		/* use PIPE_A for displayport */
-		x = 0;
+
+		/*
+		 * eDP has a transcoder to itself; everything else takes
+		 * the first pipe that is going spare.
+		 */
+		if(igfx->type == TypeHSW && port == PortDPA){
+			if((x = allocpipe(igfx, 3)) != 3)
+				goto Nopipe;
+		} else if((x = allocpipe(igfx, 0)) < 0)
+			goto Nopipe;
 
 		if(igfx->type == TypeHSW){
 			if(port == PortDPA){
@@ -1220,8 +1348,6 @@ init(Vga* vga, Ctlr* ctlr)
 
 				/* only enable panel for eDP */
 				igfx->ppcontrol.v |= 5;
-				/* use eDP pipe */
-				x = 3;
 				c = rr(igfx, igfx->pipe[x].dpctl.a);
 				if((c & 7<<20) == 2<<20)	/* 0 is bpc=8 */
 					bpc = 6;
@@ -1320,6 +1446,7 @@ init(Vga* vga, Ctlr* ctlr)
 		break;
 	}
 	p = &igfx->pipe[x];
+	bypp = m->z / 8;
 
 	/* plane enable, 32bit BGRX 8:8:8 */
 	p->dsp->cntr.v = (1<<31) | (6<<26);
@@ -1328,21 +1455,27 @@ init(Vga* vga, Ctlr* ctlr)
 	else
 		p->dsp->cntr.v &= ~511;	/* mbz */
 
-	/* stride must be 64 byte aligned */
-	p->dsp->stride.v = m->x * (m->z / 8);
-	p->dsp->stride.v += 63;
-	p->dsp->stride.v &= ~63;
-
-	/* virtual width in pixels */
-	vga->virtx = p->dsp->stride.v / (m->z / 8);
+	/* every plane strides by the width of the screen they share */
+	p->dsp->stride.v = vga->virtx * bypp;
 
 	/* plane position and size */
 	p->dsp->pos.v = 0;
 	p->dsp->size.v = (m->y - 1)<<16 | (m->x - 1);	/* sic */
 
-	p->dsp->surf.v = 0;
-	p->dsp->linoff.v = 0;
-	p->dsp->tileoff.v = 0;
+	/*
+	 * This head shows the screen from its own corner down.  The
+	 * surface address holds whole pages only from gen4 on, so what
+	 * is left of the offset to that corner goes in the plane's own
+	 * offset: as a byte count in linoff, which is all gen3 has, and
+	 * as the x and y it comes to in tileoff, which is what gen4 and
+	 * later read.  Writing both suits either.
+	 */
+	off = h->y * p->dsp->stride.v + h->x * bypp;
+	p->dsp->surf.v = off & ~0xFFF;
+	off &= 0xFFF;
+	p->dsp->linoff.v = off;
+	p->dsp->tileoff.v = (off / p->dsp->stride.v)<<16
+		| (off % p->dsp->stride.v / bypp);
 	p->dsp->leftsurf.v = 0;
 
 	/* cursor plane off */
@@ -1356,8 +1489,6 @@ init(Vga* vga, Ctlr* ctlr)
 		error("%s: frequency %d out of range\n", ctlr->name, m->frequency);
 
 	initpipe(igfx, p, m, bpc, port);
-
-	ctlr->flag |= Finit;
 }
 
 static void
@@ -1697,11 +1828,9 @@ checkgtt(Igfx *igfx, Vga *vga)
 	char buf[64], *fl[5];
 	u32int i, j, *gtt;
 	uvlong e, pa, nilpte;
-	Mode *m;
 
 	if(igfx->mmio == nil)
 		return;
-	m = vga->mode;
 	gtt = (u32int*)((uchar*)igfx->mmio + igfx->pci->mem[0].size/2);
 
 	/*
@@ -1719,9 +1848,10 @@ checkgtt(Igfx *igfx, Vga *vga)
 			break;
 	if(i == 1)
 		return;
-	n = m->x * m->y * m->z / 8;
-	trace("checkgtt x=%d y=%d z=%d mem=%llud\n",
-		m->x, m->y, m->z, (uvlong)i<<12);
+	/* the heads all scan out of the one screen, so map all of it */
+	n = vga->virtx * vga->virty * vga->mode->z / 8;
+	trace("checkgtt x=%lud y=%lud z=%d mem=%llud\n",
+		vga->virtx, vga->virty, vga->mode->z, (uvlong)i<<12);
 	if((uvlong)i<<12 >= n)
 		return;
 
