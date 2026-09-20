@@ -130,9 +130,10 @@ See
 .IR vga (3).
 .TP
 .B -w
-after loading, stay in the background watching the connectors, and
-load everything again when a monitor comes or goes.
-Does nothing without
+if a head asked for did not come up, stay in the background waiting
+for its monitor, and load everything again when one arrives.
+Gives up as soon as everything asked for is there, and does nothing
+without
 .BR -l ,
 or on a card that cannot report what is plugged in.
 .TP
@@ -280,14 +281,24 @@ plugged into still gets its own screen.
 .B -w
 then picks it up when it arrives:
 .I vga
-watches the connectors and starts a fresh copy of itself, with the
-same arguments, whenever the set of them with a monitor on changes.
+waits for a connector to come alive and starts a fresh copy of
+itself with the same arguments, until everything asked for is
+there.
+A monitor going away is not waited for and does not set the screen
+up again, since the screen it was part of is still the screen;
+switching a KVM to and fro would otherwise shuffle the windows
+about on every turn.
 Only one watcher runs: it holds
 .B /srv/vgawatch
 while it does, and a second
 .B -w
 quietly does not watch, because two of them reloading at once fight
 over the i2c lines and neither can read an EDID.
+.PP
+.I Vga
+exits with the status
+.B incomplete
+when a head it was asked for did not come up.
 .B Screenrc
 passes
 .B -w

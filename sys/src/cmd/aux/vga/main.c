@@ -8,6 +8,7 @@
 Biobuf stdout;
 
 static int iflag, lflag, pflag, rflag, wflag;
+static int complete = 1;	/* every head asked for came up */
 
 static char *dbname = "/lib/vgadb";
 static char monitordb[128];
@@ -575,17 +576,23 @@ livemask(Vga *vga)
 }
 
 /*
- * Watch the connectors and set the screen up again when a monitor
- * comes or goes.  A fresh vga does that rather than this one going
- * round twice: the drivers snarf the hardware once and are not
- * written to be run through again.  The mask has to hold still for
- * a poll before it is believed, so that a monitor waking up does
- * not set the mode twice.
+ * Wait for the monitors that were asked for and did not turn up,
+ * and set the screen up again when one of them does.  A fresh vga
+ * does that rather than this one going round twice: the drivers
+ * snarf the hardware once and are not written to be run through
+ * again.  It gives up as soon as a reload says everything came up.
+ *
+ * A monitor going away is not interesting: the screen it was part
+ * of is still the screen, and taking it apart and putting it back
+ * as a kvm is switched to and fro would only shuffle the windows
+ * around.  So only a connector that has come alive counts, and the
+ * mask has to hold still for a poll before it is believed.
  */
 static void
 watch(Vga *vga, char **argv)
 {
 	ulong now, was, last;
+	Waitmsg *w;
 	char *p;
 	int srv;
 
@@ -622,10 +629,16 @@ watch(Vga *vga, char **argv)
 		break;
 	}
 
-	for(last = was;; last = now){
+	for(last = was;;){
 		sleep(2000);
-		if((now = livemask(vga)) == was || now != last)
+		if((now = livemask(vga)) != last){
+			last = now;	/* still moving; let it settle */
 			continue;
+		}
+		if((now & ~was) == 0){
+			was = now;	/* nothing new, only losses */
+			continue;
+		}
 		/*
 		 * A connector asserts hot plug detect before it will
 		 * answer for its edid, so give it a moment.
@@ -644,8 +657,14 @@ watch(Vga *vga, char **argv)
 			fprint(2, "%s: cannot exec %s: %r\n", argv0, p);
 			exits("exec");
 		}
-		waitpid();
-		was = now = livemask(vga);
+		if((w = wait()) != nil){
+			if(w->msg[0] == 0){
+				free(w);
+				exits(nil);	/* it all came up */
+			}
+			free(w);
+		}
+		was = last = livemask(vga);
 	}
 }
 
@@ -837,6 +856,7 @@ main(int argc, char** argv)
 				 */
 				fprint(2, "%s: %s\n", argv0, p);
 				h0spec = nil;
+				complete = 0;
 			}else
 				vga->mode = vga->head[0].mode;
 		}
@@ -859,9 +879,11 @@ main(int argc, char** argv)
 					snprint(buf, sizeof buf, "0x0x%d", z);
 					vga->mode = head0mode(vga, type, buf,
 						hspec, nhspec);
-					if(vga->mode != nil)
+					if(vga->mode != nil){
 						fprint(2, "%s: no monitor does %s, using %s\n",
 							argv0, psize, vga->mode->size);
+						complete = 0;
+					}
 				}
 			}
 			if(vga->mode == nil){
@@ -879,8 +901,10 @@ main(int argc, char** argv)
 			vga->nhead = 1;
 		}
 		for(i = 0; i < nhspec; i++)
-			if((p = addhead(vga, hspec[i], type, "", vga->mode->z)) != nil)
+			if((p = addhead(vga, hspec[i], type, "", vga->mode->z)) != nil){
 				fprint(2, "%s: %s\n", argv0, p);
+				complete = 0;
+			}
 
 		/*
 		 * Origins are relative, so a head may have been put above
@@ -1044,11 +1068,11 @@ main(int argc, char** argv)
 			if(pflag)
 				dump(vga);
 
-			if(wflag)
+			if(wflag && !complete)
 				watch(vga, oargv);
 		}
 	}
 
 	trace("main->exits\n");
-	exits(0);
+	exits(complete ? nil : "incomplete");
 }
