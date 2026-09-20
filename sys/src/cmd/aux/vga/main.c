@@ -591,10 +591,11 @@ livemask(Vga *vga)
 static void
 watch(Vga *vga, char **argv)
 {
+	enum { Ntries = 3 };	/* attempts at one arrival */
 	ulong now, was, last;
 	Waitmsg *w;
 	char *p;
-	int srv;
+	int srv, tries;
 
 	if((was = livemask(vga)) == ~0UL){
 		fprint(2, "%s: cannot watch for monitors on this card\n", argv0);
@@ -629,7 +630,7 @@ watch(Vga *vga, char **argv)
 		break;
 	}
 
-	for(last = was;;){
+	for(last = was, tries = 0;;){
 		sleep(2000);
 		if((now = livemask(vga)) != last){
 			last = now;	/* still moving; let it settle */
@@ -637,13 +638,15 @@ watch(Vga *vga, char **argv)
 		}
 		if((now & ~was) == 0){
 			was = now;	/* nothing new, only losses */
+			tries = 0;
 			continue;
 		}
 		/*
 		 * A connector asserts hot plug detect before it will
-		 * answer for its edid, so give it a moment.
+		 * answer for its edid, so give it a moment, and longer
+		 * each time it turns out not to have been long enough.
 		 */
-		sleep(1000);
+		sleep(1000 << tries);
 		/*
 		 * Run it in a child rather than becoming it, so that a
 		 * reload which cannot do anything -- every monitor
@@ -657,14 +660,23 @@ watch(Vga *vga, char **argv)
 			fprint(2, "%s: cannot exec %s: %r\n", argv0, p);
 			exits("exec");
 		}
-		if((w = wait()) != nil){
-			if(w->msg[0] == 0){
-				free(w);
-				exits(nil);	/* it all came up */
-			}
+		w = wait();
+		if(w != nil && w->msg[0] == 0){
 			free(w);
+			exits(nil);	/* it all came up */
 		}
+		free(w);
+		/*
+		 * It did not.  The monitor may just have been slow to
+		 * answer for its edid, so try again before taking this
+		 * arrival as dealt with; but it may as easily be a head
+		 * asked for that is not there, and setting the mode
+		 * over and over would be worse than waiting.
+		 */
+		if(++tries < Ntries)
+			continue;
 		was = last = livemask(vga);
+		tries = 0;
 	}
 }
 
