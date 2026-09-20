@@ -577,7 +577,15 @@ snarf(Vga* vga, Ctlr* ctlr)
 			igfx->pfit[x].winsize	= snarfreg(igfx, 0x68074 + 0x800*x);
 			igfx->pfit[x].ctrl	= snarfreg(igfx, 0x68080 + 0x800*x);
 
-			y = (igfx->pfit[x].ctrl.v >> 29) & 3;
+			/*
+			 * Up to ivy bridge a panel fitter says which pipe
+			 * it is on; from haswell each pipe has one of its
+			 * own and those bits pick the filter instead.
+			 */
+			if(igfx->type == TypeHSW)
+				y = x;
+			else
+				y = (igfx->pfit[x].ctrl.v >> 29) & 3;
 			if(igfx->pipe[y].pfit == nil)
 				igfx->pipe[y].pfit = &igfx->pfit[x];
 		}
