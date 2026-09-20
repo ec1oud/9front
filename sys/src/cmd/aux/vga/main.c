@@ -304,6 +304,25 @@ spokenfor(Vga *vga, char **spec, int nspec, int display)
 	return 0;
 }
 
+/*
+ * The mode for the first head: from the first monitor that can show
+ * it and that no other head has named, then from any that can.
+ */
+static Mode*
+head0mode(Vga *vga, char *type, char *size, char **spec, int nspec)
+{
+	Mode *m;
+	int i;
+
+	m = nil;
+	for(i = 1; m == nil && nspec > 0 && i <= nelem(vga->edid); i++)
+		if(!spokenfor(vga, spec, nspec, i))
+			m = dbedidmode(vga, type, type, size, i);
+	if(m == nil)
+		m = dbedidmode(vga, type, type, size, 0);
+	return m;
+}
+
 static char*
 seriallist(Vga *vga, char *buf, char *e)
 {
@@ -731,18 +750,23 @@ main(int argc, char** argv)
 				vga->mode = dbvesamode(vga, psize);
 			}else {
 				vga->mode = dbmode(dbfor(type), type, psize);
-				/*
-				 * Take the first monitor that can show the
-				 * mode and that no other head has named,
-				 * then any that can.
-				 */
-				for(i = 1; vga->mode == nil && nhspec > 0
-				&& i <= nelem(vga->edid); i++)
-					if(!spokenfor(vga, hspec, nhspec, i))
-						vga->mode = dbedidmode(vga, type,
-							type, psize, i);
 				if(vga->mode == nil)
-					vga->mode = dbedidmode(vga, type, type, psize, 0);
+					vga->mode = head0mode(vga, type, psize,
+						hspec, nhspec);
+				if(vga->mode == nil){
+					/*
+					 * Nothing attached can show the mode
+					 * that was asked for.  A monitor's own
+					 * idea of one beats no screen at all,
+					 * as long as it is said out loud.
+					 */
+					snprint(buf, sizeof buf, "0x0x%d", z);
+					vga->mode = head0mode(vga, type, buf,
+						hspec, nhspec);
+					if(vga->mode != nil)
+						fprint(2, "%s: no monitor does %s, using %s\n",
+							argv0, psize, vga->mode->size);
+				}
 			}
 			if(vga->mode == nil)
 				error("main: %s@%s not in %s\n", type, psize, monitordb);

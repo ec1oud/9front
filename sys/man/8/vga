@@ -154,9 +154,16 @@ not specifying it disables scaling altogether.
 is used to switch to a specific display using its index
 .IR N .
 .PP
-The mode must appear in 
+The mode must appear either in
 .B /lib/vgadb
-as a value for one of the monitor entries.
+as a value for one of the monitor entries, or in the EDID of a
+monitor that is attached; most monitors are not in
+.B /lib/vgadb
+and do not need to be.
+If none of the attached monitors can show it,
+.I vga
+says so and uses the mode the first of them says it prefers, rather
+than leaving the display as the bootloader left it.
 The usual modes are
 .BR 640x480x[18] ,
 .BR 800x600x[18] ,
@@ -320,10 +327,10 @@ Extend the screen onto whatever second monitor is attached:
 aux/vga -l -H '' 3840x2160x32
 .EE
 .PP
-Put a 1080p monitor on connector 5 to the right of a 4K one:
+Put it to the left of the first instead:
 .IP
 .EX
-aux/vga -l -H 'display=5 size=1920x1080' 3840x2160x32
+aux/vga -l -H 'at=-3840,0' 3840x2160x32
 .EE
 .PP
 Show the same picture on both, with the second monitor over the
@@ -337,19 +344,19 @@ Pin two monitors of the same model to the sides they are actually on:
 .IP
 .EX
 aux/vga -l -0 'serial=AU52130000336' \
-	-H 'serial=AU52130000992 at=-3840,0' 3840x2160x32
-.EE
-.PP
-Put the second monitor to the left of the first instead:
-.IP
-.EX
-aux/vga -l -H 'at=-3840,0' 3840x2160x32
+	-H 'serial=AU52143000562 at=-3840,0' 3840x2160x32
 .EE
 .PP
 Drive the second monitor at half its refresh rate:
 .IP
 .EX
 aux/vga -l -H 'mode=3840x2160@30Hz' 3840x2160x32
+.EE
+.PP
+Drive it at a size it does not ask for, on a named connector:
+.IP
+.EX
+aux/vga -l -H 'display=5 size=1920x1080' 3840x2160x32
 .EE
 .PP
 List the connectors that have a monitor on them:
