@@ -27,9 +27,12 @@ if(test -f /dev/vgactl || bind -a '#v' /dev >[2] /dev/null){
 		if(! ~ $"monitor ''){
 			@{
 				rfork n
+				heads=()
+				for(h in $head1 $head2 $head3)
+					heads=($heads -H $h)
 				if(~ $monitor vesa)
 					aux/realemu
-				aux/vga -l $vgasize
+				aux/vga -l $heads $vgasize
 			}
 		}
 	}

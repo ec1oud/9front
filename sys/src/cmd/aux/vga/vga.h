@@ -127,6 +127,22 @@ struct Modelist {
 	Modelist *next;
 };
 
+enum {
+	Nhead		= 4,		/* scanouts sharing one framebuffer */
+};
+
+/*
+ * A head is one monitor: the timings it is driven at and the corner
+ * of the screen it shows.  Every head scans out of the same image,
+ * so they tile the virtual screen rather than each having one.
+ */
+typedef struct Head Head;
+struct Head {
+	Mode*	mode;
+	long	x;			/* origin within the virtual screen */
+	long	y;
+};
+
 typedef struct Edid {
 	char		mfr[4];		/* manufacturer */
 	char		serialstr[16];	/* serial number as string (in extended data) */
@@ -207,7 +223,10 @@ typedef struct Vga {
 	char*	bios;			/* matching BIOS string */
 	Pcidev*	pci;			/* matching PCI device if any */
 
-	Mode*	mode;
+	Mode*	mode;			/* same as head[0].mode */
+
+	Head	head[Nhead];
+	int	nhead;
 
 	ulong	virtx;			/* resolution of virtual screen */
 	ulong	virty;

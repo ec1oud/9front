@@ -15,6 +15,11 @@ vga \- configure a VGA card
 .I monitor
 ]
 [
+.B -H
+.I head
+]
+\&...
+[
 .B -t
 .I tilt
 ]
@@ -67,6 +72,12 @@ disable the use of the hardware graphics cursor.
 .B -d
 include the color palette in whatever actions are performed,
 usually printing the contents.
+.TP
+.BI -H " head"
+drive an additional monitor from the same screen; see
+.B HEADS
+below.
+May be repeated.
 .TP
 .B -i
 when used with
@@ -152,6 +163,86 @@ is of the form
 .I X x Y
 and configures the display to have a virtual
 screen of the given size.
+.SH HEADS
+Every monitor attached to one controller shows part of a single
+screen: they tile it rather than each having one of their own,
+so a window dragged off the edge of one appears on the next.
+The
+.I mode
+argument drives the first monitor from the top left corner of the
+screen; each
+.B -H
+adds another.
+.I Head
+is a list of
+.IB attribute = value
+pairs separated by spaces, all of them optional:
+.TF monitor
+.TP
+.B display
+the connector it is plugged into, as
+.B -p
+prints it.
+The default takes the lowest numbered connector with a monitor on it
+that no other head is using, so the connectors need not be known.
+.TP
+.B size
+the mode this monitor is driven at, as
+.IB X x Y
+or
+.IB X x Y x Z
+.RB ( Z
+defaults to the depth of the first monitor).
+The default is the mode the monitor's EDID says it prefers.
+.TP
+.B mode
+the name of a mode in the monitor's EDID, as
+.B -p
+prints it, when
+.B size
+is not enough to pick one \(em say
+.B 3840x2160@30Hz
+where the monitor offers 30 and 60Hz at the same size.
+.TP
+.B at
+.IB X , Y
+of this monitor's top left corner, relative to the first monitor.
+The default places it immediately to the right of the head before it.
+Negative values are fine: the screen is slid so that its own top left
+corner ends up at
+.BR 0,0 ,
+so
+.B at=-1920,0
+puts this monitor to the left of the first one.
+.TP
+.B monitor
+the
+.IR vgadb (6)
+entry to take the timings from, if not the one
+.B -m
+named.
+.PP
+A head that cannot be brought up \(em nothing plugged into that
+connector, or a mode the monitor does not have \(em is reported and
+skipped, not fatal, so a laptop configured for a monitor it is not
+plugged into still gets its own screen.
+.PP
+An empty
+.I head
+therefore asks for the next monitor at its own preferred mode:
+.IP
+.EX
+aux/vga -l -H '' 3840x2160x32
+.EE
+.PP
+Any other attribute is passed through to the driver as if it had
+come from the monitor's
+.IR vgadb (6)
+entry.
+The screen is grown to hold every head, so the virtual
+.I size
+argument need not be given.
+Only the Intel driver understands more than one head.
 .PP
 Using the monitor name
 .B vesa
@@ -182,6 +273,43 @@ aux/vga -l text
 switches out of graphics mode back into text mode.
 It uses the VESA BIOS.
 .SH EXAMPLES
+Extend the screen onto whatever second monitor is attached:
+.IP
+.EX
+aux/vga -l -H '' 3840x2160x32
+.EE
+.PP
+Put a 1080p monitor on connector 5 to the right of a 4K one:
+.IP
+.EX
+aux/vga -l -H 'display=5 size=1920x1080' 3840x2160x32
+.EE
+.PP
+Show the same picture on both, with the second monitor over the
+top left corner of the screen:
+.IP
+.EX
+aux/vga -l -H 'at=0,0' 3840x2160x32
+.EE
+.PP
+Put the second monitor to the left of the first instead:
+.IP
+.EX
+aux/vga -l -H 'at=-3840,0' 3840x2160x32
+.EE
+.PP
+Drive the second monitor at half its refresh rate:
+.IP
+.EX
+aux/vga -l -H 'mode=3840x2160@30Hz' 3840x2160x32
+.EE
+.PP
+List the connectors that have a monitor on them:
+.IP
+.EX
+aux/vga -p | grep display
+.EE
+.PP
 Change the display resolution:
 .IP
 .EX
@@ -231,6 +359,18 @@ aux/vga -ip 1376x1024x8 >/tmp/x
 .B /env/monitor
 display type (default
 .IR vga ).
+.TP
+.B /env/head1
+.TP
+.B /env/head2
+.TP
+.B /env/head3
+additional heads, passed to
+.B -H
+by
+.B screenrc
+(see
+.IR cpurc (8)).
 .TP
 .B /lib/vgadb
 VGA configuration file.

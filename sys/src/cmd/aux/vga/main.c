@@ -22,6 +22,11 @@ dump(Vga* vga)
 	if(vga->mode)
 		dbdumpmode(vga->mode);
 
+	for(i = 0; i < vga->nhead; i++)
+		Bprint(&stdout, "vga->head[%d]: %dx%d at %ld,%ld\n", i,
+			vga->head[i].mode->x, vga->head[i].mode->y,
+			vga->head[i].x, vga->head[i].y);
+
 	for(attr = vga->attr; attr; attr = attr->next)
 		Bprint(&stdout, "vga->attr: %s=%s\n", attr->attr, attr->val);
 
@@ -40,8 +45,11 @@ dump(Vga* vga)
 	}
 
 	for(i=0; i < nelem(vga->edid); i++){
-		if(vga->edid[i])
-			printedid(vga->edid[i]);
+		if(vga->edid[i] == nil)
+			continue;
+		printitem("edid", "display");
+		Bprint(&stdout, "%d\n", i+1);
+		printedid(vga->edid[i]);
 	}
 
 	Bprint(&stdout, "\n");
@@ -142,8 +150,12 @@ linear(Vga* vga)
 		vgactlw("linear", "0");
 }
 
+/*
+ * Find a mode the monitor itself says it can do.  Port is the display
+ * number a head asked for, or zero to take any monitor's word for it.
+ */
 static Mode*
-dbedidmode(Vga *vga, char *type, char *size)
+dbedidmode(Vga *vga, char *type, char *name, char *size, int port)
 {
 	char buf[32], *p;
 	int i, x, y, z;
@@ -164,14 +176,14 @@ dbedidmode(Vga *vga, char *type, char *size)
 	}
 
 	for(i=0; i<nelem(vga->edid); i++){
-		if(vga->edid[i] == nil)
+		if(vga->edid[i] == nil || (port != 0 && i != port-1))
 			continue;
 		for(l = vga->edid[i]->modelist; l != nil; l = l->next)
-			if(strcmp(l->name, type) == 0)
+			if(strcmp(l->name, name) == 0)
 				goto found;
 	}
 	for(i=0; i<nelem(vga->edid); i++){
-		if(vga->edid[i] == nil)
+		if(vga->edid[i] == nil || (port != 0 && i != port-1))
 			continue;
 		for(l = vga->edid[i]->modelist; l != nil; l = l->next)
 			if((x == 0 || l->x == x) && (y == 0 || l->y == y))
@@ -190,6 +202,258 @@ found:
 	return m;
 }
 
+/*
+ * A monitor whose description was handed to us in the environment
+ * overrides the one in the database.
+ */
+static char*
+dbfor(char *type)
+{
+	if(getenv(type) != nil)
+		snprint(monitordb, sizeof monitordb, "/env/%s", type);
+	else
+		strecpy(monitordb, monitordb+sizeof monitordb, dbname);
+	return monitordb;
+}
+
+/*
+ * The connector a head lands on, worked out the way the driver does
+ * it: the display attribute names it, lcd and vga have fixed ones.
+ */
+static int
+headport(Mode *m)
+{
+	char *val;
+
+	if((val = dbattr(m->attr, "display")) != nil)
+		return atoi(val);
+	if(dbattr(m->attr, "lcd") != nil)
+		return 2;
+	return 1;
+}
+
+/*
+ * The lowest numbered connector with a monitor on it that no head is
+ * using yet, so a head can be asked for without knowing the numbers.
+ */
+static int
+nextdisplay(Vga *vga)
+{
+	int i, j;
+
+	for(i = 1; i <= nelem(vga->edid); i++){
+		if(vga->edid[i-1] == nil)
+			continue;
+		for(j = 0; j < vga->nhead; j++)
+			if(headport(vga->head[j].mode) == i)
+				break;
+		if(j >= vga->nhead)
+			return i;
+	}
+	return 0;
+}
+
+static char*
+modelist(Vga *vga, int port, char *buf, char *e)
+{
+	Modelist *l;
+	char *p;
+
+	p = buf;
+	if(port >= 1 && port <= nelem(vga->edid) && vga->edid[port-1] != nil)
+		for(l = vga->edid[port-1]->modelist; l != nil; l = l->next)
+			p = seprint(p, e, "%s%s", p == buf ? "" : " ", l->name);
+	if(p == buf)
+		seprint(p, e, "none");
+	return buf;
+}
+
+static char*
+displaylist(Vga *vga, char *buf, char *e)
+{
+	char *p;
+	int i;
+
+	p = buf;
+	for(i = 1; i <= nelem(vga->edid); i++)
+		if(vga->edid[i-1] != nil)
+			p = seprint(p, e, "%s#%d", p == buf ? "" : " ", i);
+	if(p == buf)
+		seprint(p, e, "none");
+	return buf;
+}
+
+static void
+fixmode(Vga *vga, Mode *m)
+{
+	/*
+	 * because vga programs shb/ehb (Crt02, Crt03) the same as
+	 * shs/ehs (Crt04, Crt05), only shb/ehb is specified in vgadb
+	 * meaning the horizontal sync pulse start and end position.
+	 */
+	if(m->shs == 0)
+		m->shs = m->shb;
+	if(m->ehs == 0)
+		m->ehs = m->ehb;
+
+	trace("vmf %d vmdf %d vf1 %lud vbw %lud\n",
+		m->frequency, m->deffrequency, vga->f[1], m->videobw);
+	if(m->frequency == 0 && m->videobw != 0 && vga->f[1] != 0){
+		/*
+		 * boost clock as much as possible subject
+		 * to video and memory bandwidth constraints
+		 */
+		ulong bytes, freq, membw;
+		double rr;
+
+		freq = m->videobw;
+		if(freq > vga->f[1])
+			freq = vga->f[1];
+
+		rr = (double)freq/(m->ht*m->vt);
+		if(rr > 85.0)		/* >85Hz is ridiculous */
+			rr = 85.0;
+
+		bytes = (m->x*m->y*m->z)/8;
+		membw = rr*bytes;
+		if(vga->membw != 0 && membw > vga->membw){
+			membw = vga->membw;
+			rr = (double)membw/bytes;
+		}
+
+		freq = rr*(m->ht*m->vt);
+		m->frequency = freq;
+
+		trace("using frequency %lud rr %.2f membw %lud\n",
+			freq, rr, membw);
+	}
+	else if(m->frequency == 0)
+		m->frequency = m->deffrequency;
+}
+
+/*
+ * Add a head from a -H attribute list: monitor=, size=, mode= and
+ * display= say what is plugged in where, at=x,y where its top left
+ * corner lands relative to the head before it.  All of them are
+ * optional, so an empty list asks for the next monitor nothing else
+ * is using, at the mode its edid says it prefers, alongside the last
+ * one.  Unnamed attributes are passed on to the driver in the mode,
+ * so display= reaches it the same way a vgadb entry's would.
+ *
+ * Returns why it could not, or nil.  A head that will not come up is
+ * not worth losing the screen over: the monitor may simply not be
+ * plugged in this time.
+ */
+static char*
+addhead(Vga *vga, char *spec, char *deftype, int defz)
+{
+	static char err[256];
+	char buf[256], sizeb[32], list[256], *f[16], *p, *type, *size, *name;
+	int i, nf, display;
+	Head *h, *prev;
+	Attr *attr, *a;
+	Mode *m;
+
+	if(vga->nhead >= nelem(vga->head)){
+		snprint(err, sizeof err, "head: no room for more than %d",
+			nelem(vga->head));
+		return err;
+	}
+
+	strecpy(buf, buf+sizeof buf, spec);
+	nf = tokenize(buf, f, nelem(f));
+	attr = nil;
+	for(i = 0; i < nf; i++){
+		if((p = strchr(f[i], '=')) == nil){
+			snprint(err, sizeof err, "head: %s is not attr=value", f[i]);
+			return err;
+		}
+		*p++ = 0;
+		attr = mkattr(attr, f[i], "%s", p);
+	}
+
+	prev = &vga->head[vga->nhead-1];
+	h = &vga->head[vga->nhead];
+	if((p = dbattr(attr, "at")) != nil){
+		h->x = strtol(p, &p, 0);
+		if(*p++ != ','){
+			snprint(err, sizeof err, "head: bad origin");
+			return err;
+		}
+		h->y = strtol(p, nil, 0);
+	}
+	else{
+		/* alongside the head before it */
+		h->x = prev->x + prev->mode->x;
+		h->y = prev->y;
+	}
+
+	if((type = dbattr(attr, "monitor")) == nil)
+		type = deftype;
+	if((name = dbattr(attr, "mode")) == nil)
+		name = type;
+
+	if((p = dbattr(attr, "display")) != nil)
+		display = atoi(p);
+	else{
+		if((display = nextdisplay(vga)) == 0){
+			snprint(err, sizeof err,
+				"head: no monitor to spare, displays are %s",
+				displaylist(vga, list, list+sizeof list));
+			return err;
+		}
+		attr = mkattr(attr, "display", "%d", display);
+	}
+	for(i = 0; i < vga->nhead; i++)
+		if(headport(vga->head[i].mode) == display){
+			snprint(err, sizeof err,
+				"head: display #%d is already head %d", display, i);
+			return err;
+		}
+
+	m = nil;
+	if((size = dbattr(attr, "size")) != nil){
+		if((p = strchr(size, 'x')) == nil || strchr(p+1, 'x') == nil){
+			snprint(sizeb, sizeof sizeb, "%sx%d", size, defz);
+			size = sizeb;
+		}
+		m = dbmode(dbfor(type), type, size);
+	}
+	else
+		size = "";	/* whatever the monitor prefers */
+	if(m == nil)
+		m = dbedidmode(vga, type, name, size, display);
+	if(m == nil){
+		if(display < 1 || display > nelem(vga->edid)
+		|| vga->edid[display-1] == nil)
+			snprint(err, sizeof err,
+				"head: no monitor on display #%d, displays are %s",
+				display, displaylist(vga, list, list+sizeof list));
+		else
+			snprint(err, sizeof err, "head: display #%d does %s, not %s",
+				display, modelist(vga, display, list, list+sizeof list),
+				*size != 0 ? size : name);
+		return err;
+	}
+
+	for(a = attr; a != nil; a = a->next){
+		if(strcmp(a->attr, "monitor") == 0
+		|| strcmp(a->attr, "mode") == 0
+		|| strcmp(a->attr, "size") == 0
+		|| strcmp(a->attr, "at") == 0)
+			continue;
+		m->attr = mkattr(m->attr, a->attr, "%s", a->val);
+	}
+
+	h->mode = m;
+	vga->nhead++;
+	fixmode(vga, m);
+
+	trace("head %d: display #%d %s at %ld,%ld\n",
+		vga->nhead-1, display, m->size, h->x, h->y);
+	return nil;
+}
+
 char*
 chanstr[32+1] = {
 [1]	"k1",
@@ -204,7 +468,7 @@ chanstr[32+1] = {
 static void
 usage(void)
 {
-	fprint(2, "usage: aux/vga [ -BcdilpvV ] [ -b bios-id ] [ -m monitor ] [ -x db ] [ -t tilt ] [ mode [ virtualsize ] ]\n");
+	fprint(2, "usage: aux/vga [ -BcdilpvV ] [ -b bios-id ] [ -m monitor ] [ -x db ] [ -t tilt ] [ -H head ] ... [ mode [ virtualsize ] ]\n");
 	exits("usage");
 }
 
@@ -212,9 +476,11 @@ void
 main(int argc, char** argv)
 {
 	char *bios, buf[256], sizeb[256], *p, *vsize, *psize, *tilt;
-	char *type, *vtype;
-	int virtual, len;
+	char *type, *vtype, *hspec[Nhead];
+	int virtual, len, nhspec, i;
+	long ox, oy;
 	Ctlr *ctlr;
+	Head *h;
 	Vga *vga;
 
 	fmtinstall('H', encodefmt);
@@ -225,6 +491,7 @@ main(int argc, char** argv)
 	if((type = getenv("monitor")) == nil)
 		type = "vga";
 	psize = vsize = "640x480x8";
+	nhspec = 0;
 
 	ARGBEGIN{
 	default:
@@ -241,6 +508,11 @@ main(int argc, char** argv)
 		break;
 	case 'd':
 		dflag = 1;
+		break;
+	case 'H':
+		if(nhspec >= nelem(hspec))
+			usage();
+		hspec[nhspec++] = EARGF(usage());
 		break;
 	case 'i':
 		iflag = 1;
@@ -343,31 +615,48 @@ main(int argc, char** argv)
 			error("%r\n");
 
 	if(iflag || lflag){
-		if(getenv(type))
-			snprint(monitordb, sizeof monitordb, "/env/%s", type);
-		else
-			strecpy(monitordb, monitordb+sizeof monitordb, dbname);
-
 		if(vga->vesa){
 			strcpy(monitordb, "vesa bios");
 			vga->mode = dbvesamode(vga, psize);
 		}else {
-			vga->mode = dbmode(monitordb, type, psize);
+			vga->mode = dbmode(dbfor(type), type, psize);
 			if(vga->mode == nil)
-				vga->mode = dbedidmode(vga, type, psize);
+				vga->mode = dbedidmode(vga, type, type, psize, 0);
 		}
 		if(vga->mode == nil)
 			error("main: %s@%s not in %s\n", type, psize, monitordb);
+		fixmode(vga, vga->mode);
 
 		/*
-		 * because vga programs shb/ehb (Crt02, Crt03) the same as
-		 * shs/ehs (Crt04, Crt05), only shb/ehb is specified in vgadb
-		 * meaning the horizontal sync pulse start and end position.
+		 * The mode on the command line drives head 0 at the top
+		 * left of the screen; -H adds the rest around it.
 		 */
-		if(vga->mode->shs == 0)
-			vga->mode->shs = vga->mode->shb;
-		if(vga->mode->ehs == 0)
-			vga->mode->ehs = vga->mode->ehb;
+		vga->head[0].mode = vga->mode;
+		vga->head[0].x = 0;
+		vga->head[0].y = 0;
+		vga->nhead = 1;
+		if(nhspec > 0 && vga->vesa)
+			error("vesa cannot drive more than one head\n");
+		for(i = 0; i < nhspec; i++)
+			if((p = addhead(vga, hspec[i], type, vga->mode->z)) != nil)
+				fprint(2, "%s: %s\n", argv0, p);
+
+		/*
+		 * Origins are relative, so a head may have been put above
+		 * or to the left of head 0.  Slide them all back into a
+		 * screen whose top left corner is 0,0.
+		 */
+		ox = oy = 0;
+		for(i = 0; i < vga->nhead; i++){
+			if(vga->head[i].x < ox)
+				ox = vga->head[i].x;
+			if(vga->head[i].y < oy)
+				oy = vga->head[i].y;
+		}
+		for(i = 0; i < vga->nhead; i++){
+			vga->head[i].x -= ox;
+			vga->head[i].y -= oy;
+		}
 
 		if(virtual){
 			if((p = strchr(vsize, 'x')) == nil)
@@ -382,40 +671,17 @@ main(int argc, char** argv)
 			vga->virty = vga->mode->y;
 		}
 
-		trace("vmf %d vmdf %d vf1 %lud vbw %lud\n",
-			vga->mode->frequency, vga->mode->deffrequency,
-			vga->f[1], vga->mode->videobw);
-		if(vga->mode->frequency == 0 && vga->mode->videobw != 0 && vga->f[1] != 0){
-			/*
-			 * boost clock as much as possible subject
-			 * to video and memory bandwidth constraints
-			 */
-			ulong bytes, freq, membw;
-			double rr;
-
-			freq = vga->mode->videobw;
-			if(freq > vga->f[1])
-				freq = vga->f[1];
-
-			rr = (double)freq/(vga->mode->ht*vga->mode->vt);
-			if(rr > 85.0)		/* >85Hz is ridiculous */
-				rr = 85.0;
-
-			bytes = (vga->mode->x*vga->mode->y*vga->mode->z)/8;
-			membw = rr*bytes;
-			if(vga->membw != 0 && membw > vga->membw){
-				membw = vga->membw;
-				rr = (double)membw/bytes;
-			}
-
-			freq = rr*(vga->mode->ht*vga->mode->vt);
-			vga->mode->frequency = freq;
-
-			trace("using frequency %lud rr %.2f membw %lud\n",
-				freq, rr, membw);
+		/* the screen has to hold every head */
+		for(i = 0; i < vga->nhead; i++){
+			h = &vga->head[i];
+			if(virtual && (h->x + h->mode->x > vga->virtx
+			|| h->y + h->mode->y > vga->virty))
+				error("virtual size smaller than head %d\n", i);
+			if(vga->virtx < h->x + h->mode->x)
+				vga->virtx = h->x + h->mode->x;
+			if(vga->virty < h->y + h->mode->y)
+				vga->virty = h->y + h->mode->y;
 		}
-		else if(vga->mode->frequency == 0)
-			vga->mode->frequency = vga->mode->deffrequency;
 
 		for(ctlr = vga->link; ctlr; ctlr = ctlr->link){
 			if(ctlr->options == 0)
@@ -525,7 +791,8 @@ main(int argc, char** argv)
 			else
 				vgactlw("hwgc", vga->hwgc->name);
 
-			if(vga->virtx != vga->mode->x || vga->virty != vga->mode->y){
+			if(vga->nhead == 1
+			&& (vga->virtx != vga->mode->x || vga->virty != vga->mode->y)){
 				sprint(buf, "%dx%d", vga->mode->x, vga->mode->y);
 				vgactlw("actualsize", buf);
 			}
