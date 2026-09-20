@@ -4,7 +4,7 @@ vga \- configure a VGA card
 .SH SYNOPSIS
 .B aux/vga
 [
-.B -BcdilpvV
+.B -BcdilpvVw
 ]
 [
 .B -b
@@ -128,6 +128,13 @@ and
 .BR right .
 See
 .IR vga (3).
+.TP
+.B -w
+after loading, stay in the background watching the connectors, and
+load everything again when a monitor comes or goes.
+Does nothing without
+.BR -l ,
+or on a card that cannot report what is plugged in.
 .TP
 .BI -x " file"
 use 
@@ -270,6 +277,19 @@ A head that cannot be brought up \(em nothing plugged into that
 connector, or a mode the monitor does not have \(em is reported and
 skipped, not fatal, so a laptop configured for a monitor it is not
 plugged into still gets its own screen.
+.B -w
+then picks it up when it arrives:
+.I vga
+watches the connectors and starts a fresh copy of itself, with the
+same arguments, whenever the set of them with a monitor on changes.
+.B Screenrc
+passes
+.B -w
+when
+.B head0
+and friends are set.
+Switching a KVM away and back counts, as long as it drops the hot
+plug detect line while it is away; most do.
 When it is the first monitor that has gone missing, the
 .I mode
 argument is shown on whatever is plugged in instead, preferring one

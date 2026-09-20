@@ -49,6 +49,13 @@ typedef struct Ctlr {
 	void	(*init)(Vga*, Ctlr*);
 	void	(*load)(Vga*, Ctlr*);
 	void	(*dump)(Vga*, Ctlr*);
+
+	/*
+	 * The connectors with something plugged into them, without
+	 * reading any edid; ~0 if the card cannot tell.
+	 */
+	ulong	(*hotplug)(Vga*, Ctlr*);
+
 	char*	type;
 
 	ulong	flag;

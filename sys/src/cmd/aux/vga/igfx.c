@@ -2042,6 +2042,24 @@ load(Vga* vga, Ctlr* ctlr)
 	ctlr->flag |= Fload;
 }
 
+/*
+ * Which connectors have something on the other end, from the hot
+ * plug detect pins rather than from the edid, so that watching for
+ * a monitor coming or going costs one register read.  The g45 parts
+ * report it differently and are left out.
+ */
+static ulong
+hotplug(Vga* vga, Ctlr* ctlr)
+{
+	Igfx *igfx;
+
+	USED(ctlr);
+	igfx = vga->private;
+	if(igfx == nil || igfx->hotplug.a == 0 || igfx->type == TypeG45)
+		return ~0UL;
+	return rr(igfx, igfx->hotplug.a) & 7<<21;	/* ports B, C and D */
+}
+
 static void
 dumpreg(char *name, char *item, Reg r)
 {
@@ -2675,6 +2693,7 @@ Ctlr igfx = {
 	init,			/* init */
 	load,			/* load */
 	dump,			/* dump */
+	hotplug,		/* hotplug */
 };
 
 Ctlr igfxhwgc = {

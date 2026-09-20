@@ -7,7 +7,7 @@
 
 Biobuf stdout;
 
-static int iflag, lflag, pflag, rflag;
+static int iflag, lflag, pflag, rflag, wflag;
 
 static char *dbname = "/lib/vgadb";
 static char monitordb[128];
@@ -557,6 +557,65 @@ addhead(Vga *vga, char *spec, char *deftype, char *defsize, int defz)
 	return nil;
 }
 
+/*
+ * The connectors that have something plugged into them, as the card
+ * can tell without reading any edid.
+ */
+static ulong
+livemask(Vga *vga)
+{
+	Ctlr *ctlr;
+	ulong m;
+
+	m = ~0UL;
+	for(ctlr = vga->link; ctlr; ctlr = ctlr->link)
+		if(ctlr->hotplug != nil)
+			m = (*ctlr->hotplug)(vga, ctlr);
+	return m;
+}
+
+/*
+ * Watch the connectors and set the screen up again when a monitor
+ * comes or goes.  A fresh vga does that rather than this one going
+ * round twice: the drivers snarf the hardware once and are not
+ * written to be run through again.  The mask has to hold still for
+ * a poll before it is believed, so that a monitor waking up does
+ * not set the mode twice.
+ */
+static void
+watch(Vga *vga, char **argv)
+{
+	ulong now, was, last;
+	char *p;
+
+	if((was = livemask(vga)) == ~0UL){
+		fprint(2, "%s: cannot watch for monitors on this card\n", argv0);
+		return;
+	}
+	p = argv[0];
+	if(*p != '/')
+		p = smprint("/bin/%s", p);
+
+	switch(rfork(RFPROC|RFFDG|RFNOTEG|RFNOWAIT)){
+	case -1:
+		fprint(2, "%s: cannot fork to watch: %r\n", argv0);
+		return;
+	default:
+		return;
+	case 0:
+		break;
+	}
+
+	for(last = was;; last = now){
+		sleep(2000);
+		if((now = livemask(vga)) == was || now != last)
+			continue;
+		exec(p, argv);
+		fprint(2, "%s: cannot exec %s: %r\n", argv0, p);
+		exits("exec");
+	}
+}
+
 char*
 chanstr[32+1] = {
 [1]	"k1",
@@ -571,7 +630,7 @@ chanstr[32+1] = {
 static void
 usage(void)
 {
-	fprint(2, "usage: aux/vga [ -BcdilpvV ] [ -b bios-id ] [ -m monitor ] [ -x db ] [ -t tilt ] [ -0 head ] [ -H head ] ... [ mode [ virtualsize ] ]\n");
+	fprint(2, "usage: aux/vga [ -BcdilpvVw ] [ -b bios-id ] [ -m monitor ] [ -x db ] [ -t tilt ] [ -0 head ] [ -H head ] ... [ mode [ virtualsize ] ]\n");
 	exits("usage");
 }
 
@@ -579,7 +638,7 @@ void
 main(int argc, char** argv)
 {
 	char *bios, buf[256], sizeb[256], *p, *vsize, *psize, *tilt;
-	char *type, *vtype, *hspec[Nhead], *h0spec;
+	char *type, *vtype, *hspec[Nhead], *h0spec, **oargv;
 	int virtual, len, nhspec, i, z;
 	long ox, oy;
 	Ctlr *ctlr;
@@ -596,6 +655,7 @@ main(int argc, char** argv)
 	psize = vsize = "640x480x8";
 	nhspec = 0;
 	h0spec = nil;
+	oargv = argv;
 
 	ARGBEGIN{
 	default:
@@ -644,6 +704,9 @@ main(int argc, char** argv)
 		break;
 	case 'v':
 		vflag = 1;
+		break;
+	case 'w':
+		wflag = 1;
 		break;
 	case 'V':
 		vflag = 1;
@@ -941,6 +1004,9 @@ main(int argc, char** argv)
 
 			if(pflag)
 				dump(vga);
+
+			if(wflag)
+				watch(vga, oargv);
 		}
 	}
 
