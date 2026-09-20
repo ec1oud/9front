@@ -186,6 +186,13 @@ struct Igfx {
 	Reg	adpa;
 	Reg	lvds;
 
+	/*
+	 * Live hot plug detect: SDEISR on the pch parts, where a bit
+	 * per port reads back the state of its hpd pin, and
+	 * PORT_HOTPLUG_STAT on g45.  Only ever read.
+	 */
+	Reg	hotplug;
+
 	Reg	vgacntrl;
 };
 
@@ -471,6 +478,8 @@ snarf(Vga* vga, Ctlr* ctlr)
 		igfx->ppstatus		= snarfreg(igfx, 0x61200);
 		igfx->ppcontrol		= snarfreg(igfx, 0x61204);
 
+		igfx->hotplug		= snarfreg(igfx, 0x61114);	/* PORT_HOTPLUG_STAT */
+
 		igfx->vgacntrl		= snarfreg(igfx, 0x071400);
 		break;
 
@@ -601,6 +610,8 @@ snarf(Vga* vga, Ctlr* ctlr)
 
 		igfx->adpa		= snarfreg(igfx, 0x0E1100);	/* DAC_CTL */
 		igfx->vgacntrl		= snarfreg(igfx, 0x041000);
+
+		igfx->hotplug		= snarfreg(igfx, 0x0C4000);	/* SDEISR */
 		break;
 	}
 
@@ -2253,6 +2264,8 @@ dump(Vga* vga, Ctlr* ctlr)
 
 	dumpreg(ctlr->name, "ppcontrol", igfx->ppcontrol);
 	dumpreg(ctlr->name, "ppstatus", igfx->ppstatus);
+
+	dumpreg(ctlr->name, "hotplug", igfx->hotplug);
 
 	dumpreg(ctlr->name, "adpa", igfx->adpa);
 	dumpreg(ctlr->name, "lvds", igfx->lvds);
