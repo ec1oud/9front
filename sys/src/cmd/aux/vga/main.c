@@ -277,6 +277,33 @@ serialdisplay(Vga *vga, char *serial)
 	return 0;
 }
 
+/*
+ * Whether one of the other heads has named this display, so that
+ * head 0 can leave a monitor alone when it is spoken for.
+ */
+static int
+spokenfor(Vga *vga, char **spec, int nspec, int display)
+{
+	char buf[256], *f[16], *p;
+	int i, j, nf;
+
+	for(i = 0; i < nspec; i++){
+		strecpy(buf, buf+sizeof buf, spec[i]);
+		nf = tokenize(buf, f, nelem(f));
+		for(j = 0; j < nf; j++){
+			if((p = strchr(f[j], '=')) == nil)
+				continue;
+			*p++ = 0;
+			if(strcmp(f[j], "display") == 0 && atoi(p) == display)
+				return 1;
+			if(strcmp(f[j], "serial") == 0
+			&& serialdisplay(vga, p) == display)
+				return 1;
+		}
+	}
+	return 0;
+}
+
 static char*
 seriallist(Vga *vga, char *buf, char *e)
 {
@@ -688,15 +715,32 @@ main(int argc, char** argv)
 		if((p = strchr(psize, 'x')) != nil && (p = strchr(p+1, 'x')) != nil)
 			z = atoi(p+1);
 		if(h0spec != nil){
-			if((p = addhead(vga, h0spec, type, psize, z)) != nil)
-				error("%s\n", p);
-			vga->mode = vga->head[0].mode;
-		}else{
+			if((p = addhead(vga, h0spec, type, psize, z)) != nil){
+				/*
+				 * Losing the monitor head 0 asked for is no
+				 * reason to have no screen at all.
+				 */
+				fprint(2, "%s: %s\n", argv0, p);
+				h0spec = nil;
+			}else
+				vga->mode = vga->head[0].mode;
+		}
+		if(h0spec == nil){
 			if(vga->vesa){
 				strcpy(monitordb, "vesa bios");
 				vga->mode = dbvesamode(vga, psize);
 			}else {
 				vga->mode = dbmode(dbfor(type), type, psize);
+				/*
+				 * Take the first monitor that can show the
+				 * mode and that no other head has named,
+				 * then any that can.
+				 */
+				for(i = 1; vga->mode == nil && nhspec > 0
+				&& i <= nelem(vga->edid); i++)
+					if(!spokenfor(vga, hspec, nhspec, i))
+						vga->mode = dbedidmode(vga, type,
+							type, psize, i);
 				if(vga->mode == nil)
 					vga->mode = dbedidmode(vga, type, type, psize, 0);
 			}
@@ -704,6 +748,8 @@ main(int argc, char** argv)
 				error("main: %s@%s not in %s\n", type, psize, monitordb);
 			fixmode(vga, vga->mode);
 			vga->head[0].mode = vga->mode;
+			vga->head[0].x = 0;
+			vga->head[0].y = 0;
 			vga->nhead = 1;
 		}
 		for(i = 0; i < nhspec; i++)

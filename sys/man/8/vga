@@ -263,6 +263,10 @@ A head that cannot be brought up \(em nothing plugged into that
 connector, or a mode the monitor does not have \(em is reported and
 skipped, not fatal, so a laptop configured for a monitor it is not
 plugged into still gets its own screen.
+When it is the first monitor that has gone missing, the
+.I mode
+argument is shown on whatever is plugged in instead, preferring one
+no other head has named.
 .PP
 An empty
 .I head
