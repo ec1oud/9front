@@ -1635,37 +1635,97 @@ disablepipe(Igfx *igfx, int x)
 		csr(igfx, igfx->dpllsel[0].a, 8<<(x*4), 0);
 }
 
+/*
+ * gen8 and later (broadwell onwards) use 8 byte gtt entries,
+ * gen6/gen7 (sandy bridge .. haswell) use 4 byte ones.
+ */
+static int
+gttwide(Igfx *igfx)
+{
+	switch(igfx->pci->did){
+	case 0x1616:	/* Broadwell HD 5500 */
+	case 0x3185:	/* Gemini Lake UHD 600 */
+		return 1;
+	}
+	return 0;
+}
+
+static uvlong
+gttget(Igfx *igfx, u32int *gtt, u32int i)
+{
+	if(gttwide(igfx))
+		return (uvlong)gtt[2*i] | (uvlong)gtt[2*i+1]<<32;
+	return gtt[i];
+}
+
+static void
+gttput(Igfx *igfx, u32int *gtt, u32int i, uvlong e)
+{
+	if(gttwide(igfx)){
+		gtt[2*i] = e;
+		gtt[2*i+1] = e>>32;
+	} else
+		gtt[i] = e;
+}
+
+/*
+ * bit 0 is present, bit 1 is writeable on gen8; the kernel pokes the
+ * framebuffer through the aperture, so it has to be set.  gen6/gen7
+ * carry physical address bits 39:32 in entry bits 11:4.
+ */
+static uvlong
+gttpte(Igfx *igfx, uvlong pa)
+{
+	if(gttwide(igfx))
+		return pa | 3;
+	return pa | (pa >> 28 & 0xFF0) | 1;
+}
+
 void
-checkgtt(Igfx *igfx, Mode *m)
+checkgtt(Igfx *igfx, Vga *vga)
 {
 	int fd, c;
-	ulong n;
+	ulong n, nent;
 	char buf[64], *fl[5];
-	u32int i, j, pa, nilpte, *gtt;
+	u32int i, j, *gtt;
+	uvlong e, pa, nilpte;
+	Mode *m;
 
 	if(igfx->mmio == nil)
 		return;
+	m = vga->mode;
 	gtt = (u32int*)((uchar*)igfx->mmio + igfx->pci->mem[0].size/2);
-	pa = (gtt[0] & ~((1<<12)-1)) + (1<<12) | 1;
-	for(i=1; i<64*1024/4-4; i++, pa+=1<<12)
-		if((gtt[i] & ~((1<<11)-1<<1)) != pa)
+
+	/*
+	 * Entries reaching the aperture, less the four at the top that
+	 * the kernel's igfxcuralloc takes for the hardware cursor.
+	 */
+	nent = (vga->apz != 0 ? vga->apz : 64*1024*1024) / (1<<12);
+	if(nent < 8)
+		return;
+	nent -= 4;
+
+	pa = (gttget(igfx, gtt, 0) & ~(uvlong)((1<<12)-1)) + (1<<12) | 1;
+	for(i=1; i<nent; i++, pa+=1<<12)
+		if((gttget(igfx, gtt, i) & ~(uvlong)((1<<11)-1<<1)) != pa)
 			break;
 	if(i == 1)
 		return;
 	n = m->x * m->y * m->z / 8;
-	trace("checkgtt x=%d y=%d z=%d mem=%ud\n",
-		m->x, m->y, m->z, i<<12);
-	if(i<<12 >= n)
+	trace("checkgtt x=%d y=%d z=%d mem=%llud\n",
+		m->x, m->y, m->z, (uvlong)i<<12);
+	if((uvlong)i<<12 >= n)
 		return;
 
 	/* unmap pages past stolen memory */
-	nilpte = gtt[64*1024/4-5];
+	nilpte = gttget(igfx, gtt, nent-1);
 	wr(igfx, 0x2170, 0);	/* flush write buffers */
-	for(j=i; j<64*1024/4-5; j++){
-		if((gtt[j] & 1) == 0 || (gtt[j] & ~((1<<11)-1<<1)) == pa)
+	for(j=i; j<nent-1; j++){
+		e = gttget(igfx, gtt, j);
+		if((e & 1) == 0 || (e & ~(uvlong)((1<<11)-1<<1)) == pa)
 			break;
-		pa = gtt[j];
-		gtt[j] = nilpte;
+		pa = e;
+		gttput(igfx, gtt, j, nilpte);
 	}
 	wr(igfx, 0x2170, 0);	/* flush write buffers */
 
@@ -1695,14 +1755,16 @@ checkgtt(Igfx *igfx, Mode *m)
 	close(fd);
 	buf[c-1] = 0;
 	if(getfields(buf, fl, nelem(fl), 0, " ") != nelem(fl)
-	|| (pa = strtoul(fl[4], nil, 16)) == 0){
+	|| (pa = strtoull(fl[4], nil, 16)) == 0){
 		werrstr("invalid physical base address");
 		goto err;
 	}
-	n >>= 12;
+	n = (n + (1<<12)-1) >> 12;	/* a partial last page still needs one */
+	if(n > nent)
+		n = nent;
 	wr(igfx, 0x2170, 0);	/* flush write buffers */
 	for(; i<n; i++, pa+=1<<12)
-		gtt[i] = pa | 1;
+		gttput(igfx, gtt, i, gttpte(igfx, pa));
 	wr(igfx, 0x2170, 0);	/* flush write buffers */
 	return;
 err:
@@ -1755,7 +1817,7 @@ load(Vga* vga, Ctlr* ctlr)
 		disablepipe(igfx, x);
 
 	/* check if enough memory has been mapped for requested mode */
-	checkgtt(igfx, vga->mode);
+	checkgtt(igfx, vga);
 
 	if(igfx->type == TypeG45){
 		/* toggle dsp a on and off (from enable sequence) */
