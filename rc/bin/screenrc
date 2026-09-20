@@ -24,6 +24,11 @@ if(test -f /dev/vgactl || bind -a '#v' /dev >[2] /dev/null){
 	ask vgasize ' is (text, 640x480x8, 1024x768x16, ...)' 1024x768x16
 	if(! ~ $"vgasize '' text none){
 		ask monitor ' is (vesa, xga, lcd, ...)' vesa
+		# a monitor not in vgadb needs no entry: vga does, and
+		# aux/vga takes the timings from the monitor's edid.  an
+		# explicitly empty monitor= still means leave it alone.
+		if(~ $#monitor 0)
+			monitor=vga
 		if(! ~ $"monitor ''){
 			@{
 				rfork n
