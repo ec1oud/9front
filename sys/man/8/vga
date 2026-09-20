@@ -15,6 +15,10 @@ vga \- configure a VGA card
 .I monitor
 ]
 [
+.B -0
+.I head
+]
+[
 .B -H
 .I head
 ]
@@ -72,6 +76,14 @@ disable the use of the hardware graphics cursor.
 .B -d
 include the color palette in whatever actions are performed,
 usually printing the contents.
+.TP
+.BI -0 " head"
+attributes for the first monitor; see
+.B HEADS
+below.
+Only needed to say which monitor that is, since the
+.I mode
+argument already gives its mode.
 .TP
 .BI -H " head"
 drive an additional monitor from the same screen; see
@@ -195,6 +207,20 @@ or
 defaults to the depth of the first monitor).
 The default is the mode the monitor's EDID says it prefers.
 .TP
+.B serial
+the serial number of the monitor this head is for, as
+.B -p
+prints it \(em either the
+.B serialstr
+string or the
+.B serial
+number, whichever the monitor fills in.
+Names a monitor rather than a connector, so it survives having the
+cables swapped, which
+.B display
+does not.
+Two monitors of the same model can only be told apart this way.
+.TP
 .B mode
 the name of a mode in the monitor's EDID, as
 .B -p
@@ -221,6 +247,17 @@ the
 entry to take the timings from, if not the one
 .B -m
 named.
+.PP
+The
+.I mode
+argument drives the first monitor, and by default that is the first
+one able to show it.
+.B -0
+takes the same attributes and says which monitor to use instead;
+.B size
+defaults to
+.I mode
+there rather than to what the monitor prefers.
 .PP
 A head that cannot be brought up \(em nothing plugged into that
 connector, or a mode the monitor does not have \(em is reported and
@@ -292,6 +329,13 @@ top left corner of the screen:
 aux/vga -l -H 'at=0,0' 3840x2160x32
 .EE
 .PP
+Pin two monitors of the same model to the sides they are actually on:
+.IP
+.EX
+aux/vga -l -0 'serial=AU52130000336' \
+	-H 'serial=AU52130000992 at=-3840,0' 3840x2160x32
+.EE
+.PP
 Put the second monitor to the left of the first instead:
 .IP
 .EX
@@ -359,6 +403,10 @@ aux/vga -ip 1376x1024x8 >/tmp/x
 .B /env/monitor
 display type (default
 .IR vga ).
+.TP
+.B /env/head0
+attributes for the first head, passed to
+.BR -0 .
 .TP
 .B /env/head1
 .TP

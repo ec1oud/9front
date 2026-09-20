@@ -253,6 +253,52 @@ nextdisplay(Vga *vga)
 	return 0;
 }
 
+/*
+ * The connector the monitor with this serial number is on.  Edid
+ * carries the serial twice, as the string in the monitor descriptor
+ * and as the number in the header; take either, since plenty of
+ * monitors fill in only one of them.
+ */
+static int
+serialdisplay(Vga *vga, char *serial)
+{
+	char buf[16];
+	int i;
+
+	for(i = 1; i <= nelem(vga->edid); i++){
+		if(vga->edid[i-1] == nil)
+			continue;
+		if(strcmp(vga->edid[i-1]->serialstr, serial) == 0)
+			return i;
+		snprint(buf, sizeof buf, "%lud", vga->edid[i-1]->serial);
+		if(strcmp(buf, serial) == 0)
+			return i;
+	}
+	return 0;
+}
+
+static char*
+seriallist(Vga *vga, char *buf, char *e)
+{
+	char *p;
+	Edid *d;
+	int i;
+
+	p = buf;
+	for(i = 1; i <= nelem(vga->edid); i++){
+		if((d = vga->edid[i-1]) == nil)
+			continue;
+		p = seprint(p, e, "%s#%d=", p == buf ? "" : " ", i);
+		if(d->serialstr[0] != 0)
+			p = seprint(p, e, "%s", d->serialstr);
+		else
+			p = seprint(p, e, "%lud", d->serial);
+	}
+	if(p == buf)
+		seprint(p, e, "none");
+	return buf;
+}
+
 static char*
 modelist(Vga *vga, int port, char *buf, char *e)
 {
@@ -332,20 +378,21 @@ fixmode(Vga *vga, Mode *m)
 }
 
 /*
- * Add a head from a -H attribute list: monitor=, size=, mode= and
- * display= say what is plugged in where, at=x,y where its top left
- * corner lands relative to the head before it.  All of them are
- * optional, so an empty list asks for the next monitor nothing else
- * is using, at the mode its edid says it prefers, alongside the last
- * one.  Unnamed attributes are passed on to the driver in the mode,
- * so display= reaches it the same way a vgadb entry's would.
+ * Add a head from an attribute list: monitor=, size=, mode=,
+ * display= and serial= say what is plugged in where, at=x,y where
+ * its top left corner lands relative to the head before it.  All of
+ * them are optional, so an empty list asks for the next monitor
+ * nothing else is using, at defsize or else the mode its edid says
+ * it prefers, alongside the last head.  Unnamed attributes are
+ * passed on to the driver in the mode, so display= reaches it the
+ * same way a vgadb entry's would.
  *
  * Returns why it could not, or nil.  A head that will not come up is
  * not worth losing the screen over: the monitor may simply not be
  * plugged in this time.
  */
 static char*
-addhead(Vga *vga, char *spec, char *deftype, int defz)
+addhead(Vga *vga, char *spec, char *deftype, char *defsize, int defz)
 {
 	static char err[256];
 	char buf[256], sizeb[32], list[256], *f[16], *p, *type, *size, *name;
@@ -372,8 +419,8 @@ addhead(Vga *vga, char *spec, char *deftype, int defz)
 		attr = mkattr(attr, f[i], "%s", p);
 	}
 
-	prev = &vga->head[vga->nhead-1];
 	h = &vga->head[vga->nhead];
+	h->x = h->y = 0;
 	if((p = dbattr(attr, "at")) != nil){
 		h->x = strtol(p, &p, 0);
 		if(*p++ != ','){
@@ -382,8 +429,9 @@ addhead(Vga *vga, char *spec, char *deftype, int defz)
 		}
 		h->y = strtol(p, nil, 0);
 	}
-	else{
+	else if(vga->nhead > 0){
 		/* alongside the head before it */
+		prev = &vga->head[vga->nhead-1];
 		h->x = prev->x + prev->mode->x;
 		h->y = prev->y;
 	}
@@ -396,7 +444,15 @@ addhead(Vga *vga, char *spec, char *deftype, int defz)
 	if((p = dbattr(attr, "display")) != nil)
 		display = atoi(p);
 	else{
-		if((display = nextdisplay(vga)) == 0){
+		if((p = dbattr(attr, "serial")) != nil){
+			if((display = serialdisplay(vga, p)) == 0){
+				snprint(err, sizeof err,
+					"head: no monitor with serial %s, serials are %s",
+					p, seriallist(vga, list, list+sizeof list));
+				return err;
+			}
+		}
+		else if((display = nextdisplay(vga)) == 0){
 			snprint(err, sizeof err,
 				"head: no monitor to spare, displays are %s",
 				displaylist(vga, list, list+sizeof list));
@@ -412,15 +468,15 @@ addhead(Vga *vga, char *spec, char *deftype, int defz)
 		}
 
 	m = nil;
-	if((size = dbattr(attr, "size")) != nil){
+	if((size = dbattr(attr, "size")) == nil)
+		size = defsize;	/* empty: whatever the monitor prefers */
+	if(*size != 0){
 		if((p = strchr(size, 'x')) == nil || strchr(p+1, 'x') == nil){
 			snprint(sizeb, sizeof sizeb, "%sx%d", size, defz);
 			size = sizeb;
 		}
 		m = dbmode(dbfor(type), type, size);
 	}
-	else
-		size = "";	/* whatever the monitor prefers */
 	if(m == nil)
 		m = dbedidmode(vga, type, name, size, display);
 	if(m == nil){
@@ -440,6 +496,7 @@ addhead(Vga *vga, char *spec, char *deftype, int defz)
 		if(strcmp(a->attr, "monitor") == 0
 		|| strcmp(a->attr, "mode") == 0
 		|| strcmp(a->attr, "size") == 0
+		|| strcmp(a->attr, "serial") == 0
 		|| strcmp(a->attr, "at") == 0)
 			continue;
 		m->attr = mkattr(m->attr, a->attr, "%s", a->val);
@@ -468,7 +525,7 @@ chanstr[32+1] = {
 static void
 usage(void)
 {
-	fprint(2, "usage: aux/vga [ -BcdilpvV ] [ -b bios-id ] [ -m monitor ] [ -x db ] [ -t tilt ] [ -H head ] ... [ mode [ virtualsize ] ]\n");
+	fprint(2, "usage: aux/vga [ -BcdilpvV ] [ -b bios-id ] [ -m monitor ] [ -x db ] [ -t tilt ] [ -0 head ] [ -H head ] ... [ mode [ virtualsize ] ]\n");
 	exits("usage");
 }
 
@@ -476,8 +533,8 @@ void
 main(int argc, char** argv)
 {
 	char *bios, buf[256], sizeb[256], *p, *vsize, *psize, *tilt;
-	char *type, *vtype, *hspec[Nhead];
-	int virtual, len, nhspec, i;
+	char *type, *vtype, *hspec[Nhead], *h0spec;
+	int virtual, len, nhspec, i, z;
 	long ox, oy;
 	Ctlr *ctlr;
 	Head *h;
@@ -492,10 +549,14 @@ main(int argc, char** argv)
 		type = "vga";
 	psize = vsize = "640x480x8";
 	nhspec = 0;
+	h0spec = nil;
 
 	ARGBEGIN{
 	default:
 		usage();
+		break;
+	case '0':
+		h0spec = EARGF(usage());
 		break;
 	case 'b':
 		bios = EARGF(usage());
@@ -615,30 +676,38 @@ main(int argc, char** argv)
 			error("%r\n");
 
 	if(iflag || lflag){
-		if(vga->vesa){
-			strcpy(monitordb, "vesa bios");
-			vga->mode = dbvesamode(vga, psize);
-		}else {
-			vga->mode = dbmode(dbfor(type), type, psize);
-			if(vga->mode == nil)
-				vga->mode = dbedidmode(vga, type, type, psize, 0);
-		}
-		if(vga->mode == nil)
-			error("main: %s@%s not in %s\n", type, psize, monitordb);
-		fixmode(vga, vga->mode);
+		if((nhspec > 0 || h0spec != nil) && vga->vesa)
+			error("vesa cannot drive more than one head\n");
 
 		/*
-		 * The mode on the command line drives head 0 at the top
-		 * left of the screen; -H adds the rest around it.
+		 * The mode on the command line drives head 0, on the
+		 * first monitor that can show it; -0 says which monitor
+		 * that is when it matters.  -H adds the rest around it.
 		 */
-		vga->head[0].mode = vga->mode;
-		vga->head[0].x = 0;
-		vga->head[0].y = 0;
-		vga->nhead = 1;
-		if(nhspec > 0 && vga->vesa)
-			error("vesa cannot drive more than one head\n");
+		z = 32;
+		if((p = strchr(psize, 'x')) != nil && (p = strchr(p+1, 'x')) != nil)
+			z = atoi(p+1);
+		if(h0spec != nil){
+			if((p = addhead(vga, h0spec, type, psize, z)) != nil)
+				error("%s\n", p);
+			vga->mode = vga->head[0].mode;
+		}else{
+			if(vga->vesa){
+				strcpy(monitordb, "vesa bios");
+				vga->mode = dbvesamode(vga, psize);
+			}else {
+				vga->mode = dbmode(dbfor(type), type, psize);
+				if(vga->mode == nil)
+					vga->mode = dbedidmode(vga, type, type, psize, 0);
+			}
+			if(vga->mode == nil)
+				error("main: %s@%s not in %s\n", type, psize, monitordb);
+			fixmode(vga, vga->mode);
+			vga->head[0].mode = vga->mode;
+			vga->nhead = 1;
+		}
 		for(i = 0; i < nhspec; i++)
-			if((p = addhead(vga, hspec[i], type, vga->mode->z)) != nil)
+			if((p = addhead(vga, hspec[i], type, "", vga->mode->z)) != nil)
 				fprint(2, "%s: %s\n", argv0, p);
 
 		/*

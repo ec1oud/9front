@@ -28,6 +28,8 @@ if(test -f /dev/vgactl || bind -a '#v' /dev >[2] /dev/null){
 			@{
 				rfork n
 				heads=()
+				if(~ $#head0 1)
+					heads=(-0 $head0)
 				for(h in $head1 $head2 $head3)
 					heads=($heads -H $h)
 				if(~ $monitor vesa)
