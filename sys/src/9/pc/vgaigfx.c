@@ -269,7 +269,60 @@ enum {
 	CURPOS,
 
 	NPIPE = 4,
+	Curside = 64,		/* the hardware cursor is 64x64 */
+
+	DSPCNTR = 0,		/* u32int indices from DSPxCNTR */
+	DSPLINOFF = 1,
+	DSPSTRIDE = 2,
+	DSPSURF = 7,
+	DSPTILEOFF = 9,
 };
+
+/*
+ * A pipe's plane starts scanning somewhere in the framebuffer and
+ * shows PIPExSRC pixels of it, so when several heads tile one screen
+ * this is the part of it this head has.  Cursor positions are
+ * measured from its corner, not the screen's.
+ */
+static Rectangle
+igfxheadrect(VGAscr* scr, int pipe)
+{
+	u32int *dsp, src, off, stride;
+	Rectangle r;
+	int bypp;
+
+	/* if the plane says nothing, fall back to one head over it all */
+	r = Rect(0, 0, 0x4000, 0x4000);
+	if(pipe == 3)
+		pipe = 0;	/* haswell edp scans out through pipe a */
+	dsp = (u32int*)((uchar*)scr->mmio + 0x70180 + pipe*0x1000);
+	if((stride = dsp[DSPSTRIDE]) == 0)
+		return r;
+	switch(dsp[DSPCNTR] >> 26 & 15){
+	case 2:		/* 8 bit indexed */
+		bypp = 1;
+		break;
+	case 5:		/* 16 bit 5:6:5 */
+		bypp = 2;
+		break;
+	default:
+		bypp = 4;
+		break;
+	}
+	off = (dsp[DSPSURF] & ~0xFFF) + dsp[DSPLINOFF];
+	r.min.x = off % stride / bypp;
+	r.min.y = off / stride;
+	if(dsp[DSPLINOFF] == 0){
+		/* gen4 and later take the leftover as x and y instead */
+		r.min.x += dsp[DSPTILEOFF] & 0x1FFF;
+		r.min.y += dsp[DSPTILEOFF] >> 16 & 0x1FFF;
+	}
+
+	src = scr->mmio[(0x6001C + pipe*0x1000)/4];
+	r.max.x = r.min.x + (src >> 16) + 1;
+	r.max.y = r.min.y + (src & 0xFFFF) + 1;
+	return r;
+}
 
 static u32int*
 igfxcurregs(VGAscr* scr, int pipe)
@@ -318,16 +371,26 @@ static int
 igfxcurmove(VGAscr* scr, Point p)
 {
 	int i, x, y;
+	Rectangle h;
 	u32int *r;
 
+	p = addpt(p, scr->offset);
 	for(i=0; i<NPIPE; i++){
-		if((r = igfxcurregs(scr, i)) != nil){
-			x = p.x + scr->offset.x;
-			if(x < 0) x = -x | 0x8000;
-			y = p.y + scr->offset.y;
-			if(y < 0) y = -y | 0x8000;
-			r[CURPOS] = (y << 16) | x;
-		}
+		if((r = igfxcurregs(scr, i)) == nil)
+			continue;
+		h = igfxheadrect(scr, i);
+		x = p.x - h.min.x;
+		y = p.y - h.min.y;
+		/*
+		 * CURPOS has no room for a position far outside the
+		 * head, so park the cursor just off the top left of
+		 * the heads it is not over rather than wrap it.
+		 */
+		if(x <= -Curside || y <= -Curside || x >= Dx(h) || y >= Dy(h))
+			x = y = -Curside;
+		if(x < 0) x = -x | 0x8000;
+		if(y < 0) y = -y | 0x8000;
+		r[CURPOS] = (y << 16) | x;
 	}
 	return 0;
 }
