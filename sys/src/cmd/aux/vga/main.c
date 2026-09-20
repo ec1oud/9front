@@ -587,11 +587,26 @@ watch(Vga *vga, char **argv)
 {
 	ulong now, was, last;
 	char *p;
+	int srv;
 
 	if((was = livemask(vga)) == ~0UL){
 		fprint(2, "%s: cannot watch for monitors on this card\n", argv0);
 		return;
 	}
+
+	/*
+	 * One watcher is enough.  Two of them reload at the same
+	 * moment and fight over the i2c lines, and then neither can
+	 * read an edid off anything.  The name goes away when the
+	 * last process holding it exits, and the reloads below drop
+	 * it as they exec, so they do not start watchers of their
+	 * own and the -w they were given is harmless.
+	 */
+	if((srv = create("/srv/vgawatch", OWRITE|ORCLOSE|OCEXEC|OEXCL, 0600)) < 0){
+		trace("watch: already watching: %r\n");
+		return;
+	}
+
 	p = argv[0];
 	if(*p != '/')
 		p = smprint("/bin/%s", p);
@@ -599,6 +614,7 @@ watch(Vga *vga, char **argv)
 	switch(rfork(RFPROC|RFFDG|RFNOTEG|RFNOWAIT)){
 	case -1:
 		fprint(2, "%s: cannot fork to watch: %r\n", argv0);
+		close(srv);
 		return;
 	default:
 		return;
@@ -610,9 +626,26 @@ watch(Vga *vga, char **argv)
 		sleep(2000);
 		if((now = livemask(vga)) == was || now != last)
 			continue;
-		exec(p, argv);
-		fprint(2, "%s: cannot exec %s: %r\n", argv0, p);
-		exits("exec");
+		/*
+		 * A connector asserts hot plug detect before it will
+		 * answer for its edid, so give it a moment.
+		 */
+		sleep(1000);
+		/*
+		 * Run it in a child rather than becoming it, so that a
+		 * reload which cannot do anything -- every monitor
+		 * unplugged, say -- does not take the watcher with it.
+		 */
+		switch(fork()){
+		case -1:
+			continue;
+		case 0:
+			exec(p, argv);
+			fprint(2, "%s: cannot exec %s: %r\n", argv0, p);
+			exits("exec");
+		}
+		waitpid();
+		was = now = livemask(vga);
 	}
 }
 
@@ -831,8 +864,14 @@ main(int argc, char** argv)
 							argv0, psize, vga->mode->size);
 				}
 			}
-			if(vga->mode == nil)
+			if(vga->mode == nil){
+				for(i = 0; i < nelem(vga->edid); i++)
+					if(vga->edid[i] != nil)
+						break;
+				if(i == nelem(vga->edid))
+					error("main: no monitors attached\n");
 				error("main: %s@%s not in %s\n", type, psize, monitordb);
+			}
 			fixmode(vga, vga->mode);
 			vga->head[0].mode = vga->mode;
 			vga->head[0].x = 0;

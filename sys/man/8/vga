@@ -282,6 +282,12 @@ then picks it up when it arrives:
 .I vga
 watches the connectors and starts a fresh copy of itself, with the
 same arguments, whenever the set of them with a monitor on changes.
+Only one watcher runs: it holds
+.B /srv/vgawatch
+while it does, and a second
+.B -w
+quietly does not watch, because two of them reloading at once fight
+over the i2c lines and neither can read an EDID.
 .B Screenrc
 passes
 .B -w
@@ -450,6 +456,11 @@ by
 .B screenrc
 (see
 .IR cpurc (8)).
+.TP
+.B /srv/vgawatch
+held by the
+.B -w
+watcher; only one runs at a time.
 .TP
 .B /lib/vgadb
 VGA configuration file.
