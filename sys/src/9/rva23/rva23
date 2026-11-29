@@ -19,6 +19,7 @@ dev
 	ip	arp chandial ip ipv6 ipaux iproute netlog nullmedium pktmedium inferno
 	uart
 	draw	screen swcursor
+	hdmi
 	mouse	screen swcursor
 	usb
 	i2c
