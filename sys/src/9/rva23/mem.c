@@ -85,6 +85,7 @@ void
 meminit(void)
 {
 	char *p;
+	uvlong fbbase, fbsize;
 	uintptr l = VDRAM + 2ULL * GiB;
 	extern u64int *sv57, *sv48, *sv39, *pGiB;
 	extern uintptr klimit;
@@ -98,6 +99,20 @@ meminit(void)
 	conf.mem[0].limit = l;
 	setuzero();
 	klimit = uzero;
+
+	/*
+	 * The display may still be scanning out of the framebuffer the
+	 * firmware left.  u-boot puts it at the top of DRAM, so lowering
+	 * the limit to its base keeps the page allocator out of it;
+	 * kmapram() below still maps the whole GiB slot, so screen.c can
+	 * reach it.
+	 */
+	if(dtbframebuffer(&fbbase, &fbsize) == 0
+	   && fbbase >= conf.mem[0].base && fbbase < conf.mem[0].limit){
+		print("meminit: firmware framebuffer %#llux+%#llux reserved\n",
+			fbbase, fbsize);
+		conf.mem[0].limit = fbbase;
+	}
 
 	if(l > klimit)
 		l = klimit;

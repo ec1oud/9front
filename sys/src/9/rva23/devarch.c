@@ -247,6 +247,23 @@ pmctlwrite(Chan*, void *a, long n, vlong)
 }
 
 static long
+dtbread(Chan*, void *a, long n, vlong off)
+{
+	uchar *p;
+	long tot;
+
+	tot = dtbblob(&p);
+	if(tot < 0)
+		error("no dtb");
+	if(off >= tot)
+		return 0;
+	if(off + n > tot)
+		n = tot - off;
+	memmove(a, p + off, n);
+	return n;
+}
+
+static long
 archctlread(Chan*, void *a, long n, vlong off)
 {
 	char buf[128];
@@ -273,6 +290,7 @@ archinit(void)
 	addarchfile("cpuid", 0444, cpuidread, nil);
 	addarchfile("pmctl", 0220, nil, pmctlwrite);
 	addarchfile("archctl", 0444, archctlread, nil);
+	addarchfile("dtb", 0444, dtbread, nil);
 	sbiinit();
 
 	for(p = knownsoc; *p != nil; p++)

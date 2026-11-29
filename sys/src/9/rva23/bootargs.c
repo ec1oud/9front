@@ -79,6 +79,7 @@ static char dtbstdout[64];
 static int dtbhasplic_;			/* root interrupt controller is a PLIC */
 static char dtbrootcompat[128];		/* root "compatible": NUL-separated list */
 static int dtbrootcompatlen;
+static uvlong fbrbase, fbrsize;		/* firmware framebuffer reservation */
 static char dtbrootmodel[96];		/* root "model" */
 
 /*
@@ -274,6 +275,37 @@ static u32int
 beget4(uchar *p)
 {
 	return (u32int)p[0]<<24 | (u32int)p[1]<<16 | (u32int)p[2]<<8 | (u32int)p[3];
+}
+
+/*
+ * The block of DRAM the firmware left its framebuffer in, from
+ * reserved-memory/framebuffer@<addr>.  u-boot adds this node when it
+ * brings the display up; it is not in the DTB on 9fat.  meminit() keeps
+ * the page allocator out of it and screen.c checks *fbaddr against it.
+ */
+int
+dtbframebuffer(uvlong *base, uvlong *size)
+{
+	if(fbrsize == 0)
+		return -1;
+	*base = fbrbase;
+	*size = fbrsize;
+	return 0;
+}
+
+/* the live blob, for #P/dtb: the loader adds nodes the file on 9fat lacks */
+long
+dtbblob(uchar **pp)
+{
+	uchar *p;
+
+	if(dtbphys == 0 || dtbphys == (uintptr)-1)
+		return -1;
+	p = (uchar*)dtbphys;
+	if(beget4(p) != DtHeader)
+		return -1;
+	*pp = p;
+	return beget4(p+4);
 }
 
 static int
@@ -553,6 +585,14 @@ devtreeprop(char *path, char *key, void *val, int len)
 			print("devtreeprop: maxmem %s\n", maxmem);
 			addconf("*maxmem", maxmem);
 		}
+		return;
+	}
+	if(strncmp(path, "/reserved-memory/framebuffer@", 29) == 0
+	   && strcmp(key, "reg") == 0 && len == 16){
+		fbrbase = (uvlong)beget4(p)<<32 | beget4(p+4);
+		fbrsize = (uvlong)beget4(p+8)<<32 | beget4(p+12);
+		print("devtreeprop: framebuffer reserved %#llux+%#llux\n",
+			fbrbase, fbrsize);
 		return;
 	}
 	if(strncmp(path, "/cpus/cpu", 9) == 0 && strcmp(key, "reg") == 0){
