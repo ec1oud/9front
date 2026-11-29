@@ -12,6 +12,7 @@ static void
 k1init(void)
 {
 	k1thermalinit();
+	screenbpif3();
 }
 
 Socmod sock1 = {

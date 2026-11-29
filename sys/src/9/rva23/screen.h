@@ -1,11 +1,6 @@
 /*
- * screen.h -- adapted for the K3 Pico-ITX from riscv64-video-branch's
- * own screen.h. Removed: the hdmi.c/i2cddc.c/v2d.c declarations
- * (including struct Mode, the EDID-derived timing type) -- none of
- * those files were ported, since this board's video path (DP1, real
- * link training) is entirely different from that reference kernel's
- * own HDMI/firmware-inherited one. See screen.c's own header for the
- * full explanation.
+ * screen.h -- the interface between the generic screen and the board
+ * driver that programs the display.
  */
 
 /* devmouse.c */
@@ -18,7 +13,8 @@ extern void mouseaccelerate(int);
 
 /* screen.c */
 extern Memimage *gscreen;
-extern void	screeninit(void);
+extern void	screenfb(uvlong pa, void *va, int w, int h, int stride);
+extern char*	screenresize(int w, int h, int stride);
 extern char*	screensettilt(char*);
 extern int	screentilt(void);
 extern char	*tiltstr[4];

@@ -2301,7 +2301,7 @@ dpuk3fbaddr(void)
 
 	fbkaddr = v;
 	fbaddr = PADDR(v);
-	screenfb(fbaddr, fbkaddr);
+	screenfb(fbaddr, fbkaddr, 1920, 1080, 1920*4);
 	print("dpuk3fb: reserved %d bytes, kaddr %#p paddr %#llux\n",
 		FbReserve, v, fbaddr);
 	return fbaddr;

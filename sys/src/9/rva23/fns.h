@@ -202,8 +202,7 @@ extern void addgpio(Gpioifc*);
 extern void gpionames(Gpiopin*, int);
 
 /* screen.c */
-extern void screeninit(void);
-extern void screenfb(uvlong pa, void *va);
+extern void screenfb(uvlong pa, void *va, int w, int h, int stride);
 
 /* devarch */
 extern Dirtab* addarchfile(char *name, int perm,

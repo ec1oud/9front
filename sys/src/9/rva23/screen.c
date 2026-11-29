@@ -1,40 +1,11 @@
 /*
- * screen.c -- generic memimage/devdraw framebuffer console, adapted
- * for the K3 Pico-ITX from riscv64-video-branch's own screen.c (BPI-F3
- * / K1, HDMI, firmware-inherited framebuffer).
+ * screen.c -- memimage/devdraw framebuffer console.
  *
- * THAT reference version never programs the display hardware at all
- * -- it takes over whatever framebuffer u-boot left scanning out on
- * HDMI, which the BPI-F3's own u-boot does but this board's does not
- * (its own comment says so explicitly: "With no reservation there is
- * no screen and devdraw fails attach, which is what happens on qemu
- * and the K3"). This board's video path is entirely different: DP1
- * (USB-C DisplayPort Alt-Mode), programmed from scratch in
- * screenpicoitx.c -- real link training, MSA, the works -- confirmed
- * showing a clean, stable image on real hardware (see
- * k3-9front-display-investigation.md). By the time archinit() gets
- * here, dpuk3dp() has already finished and the DPU/DP1 pipeline is
- * live; this file's only job is to hand that already-working
- * framebuffer to the generic memimage/devdraw layer, which is what
- * everything below this comment still does unchanged from the
- * reference version -- newscreen(), attachscreen(), flushmemscreen(),
- * the console (myscreenputs/screenwin), and the cursor.
- *
- * Also shared with the K3 CoM260 IFX carrier board (screencom260.c) --
- * this file is board-agnostic, it just hands off whichever board's
- * already-live DP1 framebuffer to the generic memimage/devdraw layer.
- *
- * Removed from the reference version, since none of it applies here:
- * dpuprobe() (guessing what firmware left running -- we already know,
- * we programmed it), the whole EDID/DDC/choosemode/screensize mode-
- * negotiation path (hdmi.c/i2cddc.c dependencies we haven't ported;
- * this codebase uses one fixed 1920x1080@60 mode throughout, and
- * v2dflush()/v2dhwdraw() (v2d.c's 2D acceleration engine, also not
- * ported -- flushmemscreen() falls back to its own plain CPU copy
- * loop, same as the reference version does when there's no engine).
- *
- * untested on real hardware: this whole file (screenpicoitx.c's own
- * hardware bring-up is confirmed; this integration layer is new).
+ * A board's display driver programs the hardware and hands the
+ * framebuffer and mode to screenfb(); screen.c owns the console, the
+ * cached memimage and the copy into the non-cacheable framebuffer.
+ * The display hardware and its modes belong to the board driver
+ * (k1/screenbpif3.c on the K1).
  */
 #include "u.h"
 #include "../port/lib.h"
@@ -55,13 +26,10 @@ enum {
 
 Memimage *gscreen;
 
-static uchar *fbraw;		/* K3 Pico-ITX's own DP1 framebuffer, made
-				 * non-cacheable in place by
-				 * dpuk3fbaddr() (screenpicoitx.c) via
-				 * mmuuncache() -- not a second mapping */
+static uchar *fbraw;		/* framebuffer, mapped non-cacheable */
 static int fbstride;		/* its bytes per line */
-static uvlong fbpa;
-static void *fbva;
+static uvlong fbpa;		/* and its physical address */
+static int fbw, fbh;		/* the mode the board programmed */
 
 static Memimage *conscol;
 static Memimage *back;
@@ -76,6 +44,7 @@ static Rectangle window;
 static void myscreenputs(char *s, int n);
 static void screenputc(char *buf);
 static void screenwin(void);
+static void screeninit(void);
 
 enum
 {
@@ -125,8 +94,8 @@ setcursor(Cursor* curs)
 }
 
 /*
- * Blanking would mean turning the display off, which needs the hardware we
- * have no documentation for.  Leave the picture up.
+ * Blanking would mean turning the display off, which is the board
+ * driver's business; leave the picture up.
  */
 void
 blankscreen(int)
@@ -154,8 +123,6 @@ hwdraw(Memdrawparam *par)
 	if(mask && mask->data->bdata == scrd)
 		swcursoravoid(par->mr);
 
-	/* no 2D engine ported (v2d.c, reference-only) -- tell devdraw to
-	 * fall back to its own plain software path */
 	return 0;
 }
 
@@ -207,12 +174,10 @@ screentilt(void)
 	return tilt;
 }
 
-static void screenwin(void);
-
 /*
  * Switch to a mode; called with drawlock held, or before there is one.
- * The framebuffer stays where the firmware put it, so the mode must fit
- * in what is left of the reservation.
+ * The board driver has already programmed the timing; this only sizes
+ * the image everyone draws on.
  */
 static char*
 newscreen(int w, int h, int t)
@@ -226,11 +191,30 @@ newscreen(int w, int h, int t)
 		freememimage(gscreen);
 	gscreen = new;
 	tilt = t;
-	fbstride = w * 4;
 	if(screenputs == myscreenputs)
 		screenwin();
 	mouseresize();
 	return nil;
+}
+
+char*
+screenresize(int w, int h, int stride)
+{
+	char *e;
+	int old;
+
+	if(w <= 0 || h <= 0 || stride < w*4)
+		return "bad mode";
+	/*
+	 * newscreen redraws the console and flushes it, so flushmemscreen
+	 * must already use the new stride.  Put the old one back if the
+	 * image could not be allocated.
+	 */
+	old = fbstride;
+	fbstride = stride;
+	if((e = newscreen(w, h, tilt)) != nil)
+		fbstride = old;
+	return e;
 }
 
 /* none, left, inverted or right; called with drawlock held */
@@ -249,48 +233,46 @@ screensettilt(char *name)
 	return newscreen(fbstride/4, tilt & 1? Dx(gscreen->r): Dy(gscreen->r), t);
 }
 
-/* a board's display driver hands over its framebuffer here */
+/* a board's display driver hands its programmed framebuffer over here */
 void
-screenfb(uvlong pa, void *va)
+screenfb(uvlong pa, void *va, int w, int h, int stride)
 {
 	fbpa = pa;
-	fbva = va;
+	fbraw = va;
+	fbw = w;
+	fbh = h;
+	fbstride = stride;
 	screeninit();
 }
 
-void
+static void
 screeninit(void)
 {
 	int width, height, depth, stride;
 	char *p;
 
-	/*
-	 * The mode is the fixed 1920x1080@60 the K3 DP1 driver sets up
-	 * before it calls screenfb.
-	 */
-	if(fbva == nil){
+	if(fbraw == nil){
 		print("screeninit: no framebuffer\n");
 		return;
 	}
 
-	width = 1920;
-	height = 1080;
+	width = fbw;
+	height = fbh;
 	depth = 32;
-	stride = width*depth/8;
+	stride = fbstride;
 
 	memimageinit();
-
-	fbraw = fbva;
-	fbstride = stride;
 
 	if(gscreen == nil && (p = newscreen(width, height, tilt)) != nil){
 		print("screeninit: %s\n", p);
 		return;
 	}
+	if((p = getconf("tiltscreen")) != nil && (p = screensettilt(p)) != nil)
+		print("screen: tiltscreen: %s\n", p);
 
 	conf.monitor = 1;
 	print("screen: %dx%dx%d stride %d at %#llux\n",
-		width, height, depth, fbstride, fbpa);
+		width, height, depth, stride, fbpa);
 
 	memdefont = getmemdefont();
 	screenwin();
@@ -331,19 +313,12 @@ flushmemscreen(Rectangle r)
 		return;
 	}
 
-	/*
-	 * No 2D engine ported (v2d.c, reference-only) -- always the plain
-	 * CPU copy loop below. fbraw is non-cacheable (mmuuncache(), see
-	 * dpuk3fbaddr() in screenpicoitx.c), so each memmove here lands
-	 * in real DRAM immediately, visible to the DPU's own DMA without
-	 * any separate cache-flush step.
-	 */
-	d = fbraw + (r.min.y - gscreen->r.min.y)*fbstride
-	    + (r.min.x - gscreen->r.min.x)*gscreen->depth/8;
-
+	/* fbraw is non-cacheable, so the copy is immediately visible to the display */
 	spitch = gscreen->width*sizeof(ulong);
 	n = bytesperline(r, gscreen->depth);
 	s = byteaddr(gscreen, r.min);
+	d = fbraw + (r.min.y - gscreen->r.min.y)*fbstride
+	    + (r.min.x - gscreen->r.min.x)*gscreen->depth/8;
 	while(r.min.y++ < r.max.y){
 		memmove(d, s, n);
 		d += fbstride;

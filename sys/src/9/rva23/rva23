@@ -58,7 +58,7 @@ ip
 	ipmux
 misc
 # soc modules: boards before their SoC, the first match is used
-	sock1	k1reset k1thermal gpiok1
+	sock1	k1reset k1thermal gpiok1 dpu screenbpif3 hdmi
 	sockpicoitx	espik3 espik3fan screenpicoitx
 	sockaibox	i2ck3fan
 	sockcom260	i2ck3fan screencom260 screenpicoitx
