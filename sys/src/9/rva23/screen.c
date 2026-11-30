@@ -25,6 +25,7 @@ enum {
 };
 
 Memimage *gscreen;
+Screenops *screenops;
 
 static uchar *fbraw;		/* framebuffer, mapped non-cacheable */
 static int fbstride;		/* its bytes per line */

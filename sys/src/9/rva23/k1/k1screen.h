@@ -5,6 +5,8 @@
  */
 
 extern Mode	hdmimode;
+extern int	hdmiclockok(int);
+extern int	hdmireadmode(Mode*);
 extern int	hdmisetmode(Mode*, uvlong);
 extern void	hdmiframeon(void);
 extern ulong	hdmiframes(void);

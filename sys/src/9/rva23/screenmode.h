@@ -11,3 +11,25 @@ struct Mode
 };
 extern int	edidmodes(uchar*, Mode*, int);
 extern int	edidcea(uchar*, int, Mode*, int);
+
+/*
+ * The board's side of #v.  The driver that programmed the display
+ * registers this before screenfb(), so devhdmi.c stays board-neutral:
+ * #v reads the current timing, lists the EDID's modes and asks the
+ * board to program a new one through here.  A nil function means the
+ * board has no such operation.
+ */
+typedef struct Screenops Screenops;
+struct Screenops
+{
+	char	*type;			/* #v/vgactl "type" line */
+	int	(*edid)(uchar*, int);
+	int	(*modes)(Mode*, int);
+	Mode*	(*curmode)(void);
+	char*	(*setmode)(Mode*);
+	ulong	(*frames)(void);
+	int	(*blanked)(void);
+	void	(*blank)(int);
+};
+
+extern Screenops *screenops;

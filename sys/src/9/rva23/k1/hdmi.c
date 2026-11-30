@@ -242,11 +242,93 @@ hdmiblanked(void)
  * separately.
  */
 int
+hdmiclockok(int clock)
+{
+	return clock > 0 && clock <= Maxclock;
+}
+
+/*
+ * The VCO prescaler is chosen by pllwords() but not stored, so recover
+ * it from the TMDS range code and confirm the result against the frame
+ * rate the timing registers imply.
+ */
+static int
+pllclock(ulong frac, ulong ival, ulong range, int htotal, int vtotal,
+	int *clockp)
+{
+	vlong vco, bitclk, fr, refresh;
+	int i, mdiv, clock, k, found;
+
+	/* the fraction is signed: pllwords() rounds the integer divider */
+	fr = frac & 0x1FFFFF;
+	if(fr & (1<<20))
+		fr -= 1<<21;
+	vco = (((vlong)(ival & 0xFF)) << 19) + fr;
+	vco = (vco * Refkhz + (1<<18)) >> 19;
+	k = (range>>5) & 3;
+	found = 0;
+	for(i = 0; i < 4; i++){
+		mdiv = 1<<i;
+		clock = vco / (10 * mdiv);
+		if(clock <= 0)
+			continue;
+		bitclk = (vlong)clock * 10;
+		if((bitclk >= 1350000 ? 1 : bitclk >= 675000 ? 2
+		  : bitclk >= 350000 ? 4 : 8) != mdiv)
+			continue;
+		if((clock/1000 >= 160 ? 0 : clock/1000 >= 85 ? 1
+		  : clock/1000 >= 42 ? 2 : 3) != k)
+			continue;
+		refresh = (vlong)clock * 1000 / ((vlong)htotal * vtotal);
+		if(refresh < 20 || refresh > 200)
+			continue;
+		*clockp = clock;
+		found++;
+	}
+	return found > 0 ? 0 : -1;
+}
+
+/*
+ * Read the timing on the wire back out of the DPU and HDMI PLL, for
+ * taking over a mode the firmware left running.
+ */
+int
+hdmireadmode(Mode *m)
+{
+	ulong size, hporch, vporch, sync;
+	int htotal, vtotal;
+
+	if(!mapped())
+		return -1;
+	size = rd(saturn, Timing+Tsize0);
+	hporch = rd(saturn, Timing+Thporch);
+	vporch = rd(saturn, Timing+Tvporch);
+	sync = rd(saturn, Timing+Tsync);
+
+	m->w = size & 0xFFFF;
+	m->h = size >> 16;
+	m->hfp = hporch & 0xFFFF;
+	m->hbp = hporch >> 16;
+	m->vfp = vporch & 0xFFFF;
+	m->vbp = vporch >> 16;
+	m->hs = sync & 0xFFF;
+	m->vs = (sync>>16) & 0xFFF;
+	m->clock = 0;
+	if(m->w <= 0 || m->h <= 0 || m->hs <= 0 || m->vs <= 0)
+		return -1;
+
+	htotal = m->w + m->hfp + m->hs + m->hbp;
+	vtotal = m->h + m->vfp + m->vs + m->vbp;
+	return pllclock(rd(hdmi, Pllfrac), rd(hdmi, Pllint),
+		rd(hdmi, Pllrange), htotal, vtotal, &m->clock);
+}
+
+int
 hdmisetmode(Mode *m, uvlong fbaddr)
 {
 	ulong frac, ival, range, v;
 
-	if(m->clock > Maxclock || m->clock <= 0 || m->w <= 0 || m->h <= 0
+	if(!hdmiclockok(m->clock) || m->w <= 0 || m->h <= 0
 	|| m->hfp < 0 || m->hs <= 0 || m->hbp < 0 || m->vfp < 0 || m->vs <= 0 || m->vbp < 0)
 		return -1;
 	if(!mapped())

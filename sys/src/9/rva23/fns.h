@@ -203,6 +203,7 @@ extern void gpionames(Gpiopin*, int);
 
 /* screen.c */
 extern void screenfb(uvlong pa, void *va, int w, int h, int stride);
+extern char* screenresize(int w, int h, int stride);
 
 /* devarch */
 extern Dirtab* addarchfile(char *name, int perm,

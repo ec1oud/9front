@@ -36,9 +36,9 @@ enum {
 	 Lmax		= 0xC4,		/* (height-1)<<16 | (width-1) */
 };
 
-static uchar edid[128];
+static uchar edid[256];
 static int haveedid;
-static Mode modes[4];
+static Mode modes[8];
 static int nmodes;
 static uvlong fbbase, fbavail;	/* the framebuffer and the room after it */
 
@@ -135,11 +135,13 @@ screenedid(uchar *buf, int n)
 int
 screenmodes(Mode *m, int max)
 {
-	int i;
+	int i, n;
 
-	for(i = 0; i < nmodes && i < max; i++)
-		m[i] = modes[i];
-	return i;
+	n = 0;
+	for(i = 0; i < nmodes && n < max; i++)
+		if(hdmiclockok(modes[i].clock))
+			m[n++] = modes[i];
+	return n;
 }
 
 static void
@@ -149,6 +151,7 @@ readedid(void)
 		return;
 	haveedid = 1;
 	nmodes = edidmodes(edid, modes, nelem(modes));
+	nmodes += edidcea(edid, sizeof edid, modes+nmodes, nelem(modes)-nmodes);
 }
 
 /*
@@ -192,6 +195,23 @@ screensize(Mode *m)
 	return screenresize(m->w, m->h, m->w*4);
 }
 
+static Mode*
+k1curmode(void)
+{
+	return hdmimode.clock != 0 ? &hdmimode : nil;
+}
+
+static Screenops k1ops = {
+	"spacemit-dpu",
+	screenedid,
+	screenmodes,
+	k1curmode,
+	screensize,
+	hdmiframes,
+	hdmiblanked,
+	hdmiblank,
+};
+
 void
 screenbpif3(void)
 {
@@ -226,6 +246,9 @@ screenbpif3(void)
 			stride = strtol(p, nil, 0);
 	} else if(dpuprobe(rbase, rsize, &fbaddr, &width, &height, &stride) < 0)
 		return;
+
+	/* what the firmware left running, for #v/vgactl */
+	hdmireadmode(&hdmimode);
 
 	fbbase = fbaddr;
 	fbavail = rbase + rsize - fbaddr;
@@ -268,5 +291,6 @@ screenbpif3(void)
 			print("screen: %dx%d: %s\n", m->w, m->h, p);
 	}
 	screenfb(fbaddr, fb, width, height, stride);
+	screenops = &k1ops;
 	hdmiframeon();
 }
