@@ -337,10 +337,13 @@ exit(int)
 		zeroprivatepages();
 		poolreset(secrmem);
 	}
-	sbireset(1, 0);		/* SRSTCOLD: works on QEMU; ignored on K1 */
+	/* the board hook first: SRST is absent on some SoCs and the call may not return */
 	if(socmod != nil && socmod->reset != nil)
 		socmod->reset();
-	sbireset(2, 0);		/* SRSTWARM */
+	if(!nosbi && soc.havesbisrst){
+		sbireset(1, 0);		/* SRSTCOLD */
+		sbireset(2, 0);		/* SRSTWARM */
+	}
 	sbishutdown();		/* legacy ext 8 */
 	for(;;)
 		;
