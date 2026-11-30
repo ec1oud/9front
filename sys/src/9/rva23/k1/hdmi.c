@@ -27,6 +27,7 @@
 #include "dat.h"
 #include "fns.h"
 #include "io.h"
+#include "../screenmode.h"
 #include "k1screen.h"
 
 enum {
@@ -95,41 +96,6 @@ wr(uchar *b, ulong off, ulong v)
 	*(ulong*)(b + off) = v;
 	coherence();
 	rd(b, off);
-}
-
-/*
- * Detailed timing descriptors: four 18-byte slots from byte 54, the first
- * being the preferred mode.  A slot whose pixel clock is zero is text.
- */
-int
-edidmodes(uchar *e, Mode *m, int max)
-{
-	uchar *d;
-	int i, n, hblank, vblank;
-
-	if(e[0] != 0 || e[1] != 0xFF || e[7] != 0)
-		return 0;
-	n = 0;
-	for(i = 0; i < 4 && n < max; i++){
-		d = e + 54 + 18*i;
-		m[n].clock = (d[0] | d[1]<<8) * 10;
-		if(m[n].clock == 0)
-			continue;
-		m[n].w = d[2] | (d[4] & 0xF0)<<4;
-		hblank = d[3] | (d[4] & 0x0F)<<8;
-		m[n].h = d[5] | (d[7] & 0xF0)<<4;
-		vblank = d[6] | (d[7] & 0x0F)<<8;
-		m[n].hfp = d[8] | (d[11] & 0xC0)<<2;
-		m[n].hs = d[9] | (d[11] & 0x30)<<4;
-		m[n].vfp = d[10]>>4 | (d[11] & 0x0C)<<2;
-		m[n].vs = (d[10] & 0x0F) | (d[11] & 0x03)<<4;
-		m[n].hbp = hblank - m[n].hfp - m[n].hs;
-		m[n].vbp = vblank - m[n].vfp - m[n].vs;
-		if(m[n].w <= 0 || m[n].h <= 0 || m[n].hbp < 0 || m[n].vbp < 0)
-			continue;
-		n++;
-	}
-	return n;
 }
 
 /*

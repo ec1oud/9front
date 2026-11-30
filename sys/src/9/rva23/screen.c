@@ -217,6 +217,132 @@ screenresize(int w, int h, int stride)
 	return e;
 }
 
+/*
+ * Detailed timing descriptors, 18 bytes each.  base is the offset of
+ * the first one in e; a slot whose pixel clock is zero is text.
+ */
+static int
+dtdmodes(uchar *e, int base, int count, Mode *m, int max)
+{
+	uchar *d;
+	int i, n, hblank, vblank;
+
+	n = 0;
+	for(i = 0; i < count && n < max; i++){
+		d = e + base + 18*i;
+		m[n].clock = (d[0] | d[1]<<8) * 10;
+		if(m[n].clock == 0)
+			continue;
+		m[n].w = d[2] | (d[4] & 0xF0)<<4;
+		hblank = d[3] | (d[4] & 0x0F)<<8;
+		m[n].h = d[5] | (d[7] & 0xF0)<<4;
+		vblank = d[6] | (d[7] & 0x0F)<<8;
+		m[n].hfp = d[8] | (d[11] & 0xC0)<<2;
+		m[n].hs = d[9] | (d[11] & 0x30)<<4;
+		m[n].vfp = d[10]>>4 | (d[11] & 0x0C)<<2;
+		m[n].vs = (d[10] & 0x0F) | (d[11] & 0x03)<<4;
+		m[n].hbp = hblank - m[n].hfp - m[n].hs;
+		m[n].vbp = vblank - m[n].vfp - m[n].vs;
+		if(m[n].w <= 0 || m[n].h <= 0 || m[n].hbp < 0 || m[n].vbp < 0)
+			continue;
+		n++;
+	}
+	return n;
+}
+
+/*
+ * The four detailed timings in the base block; the first is the
+ * preferred mode.
+ */
+int
+edidmodes(uchar *e, Mode *m, int max)
+{
+	if(e[0] != 0 || e[1] != 0xFF || e[7] != 0)
+		return 0;
+	return dtdmodes(e, 54, 4, m, max);
+}
+
+/*
+ * The CEA-861 VICs this driver has PLL settings for.  4K@60 (VIC 97)
+ * is normally advertised only as YCbCr 4:2:0; it is listed so a 4:4:4
+ * attempt can be made with the same timing.
+ */
+typedef struct CeaVic CeaVic;
+struct CeaVic
+{
+	int	vic;
+	Mode	m;
+};
+static CeaVic ceavics[] = {
+	{ 16,	{148500, 1920, 88, 44, 148, 1080, 4, 5, 36} },	/* 1080p60 */
+	{ 31,	{148500, 1920, 528, 44, 148, 1080, 4, 5, 36} },	/* 1080p50 */
+	{ 95,	{297000, 3840, 176, 88, 296, 2160, 8, 10, 72} },	/* 4K30 */
+	{ 97,	{594000, 3840, 176, 88, 296, 2160, 8, 10, 72} },	/* 4K60 */
+};
+
+static int
+samemode(Mode *a, Mode *b)
+{
+	return a->clock == b->clock && a->w == b->w && a->h == b->h
+		&& a->hfp == b->hfp && a->hs == b->hs && a->hbp == b->hbp
+		&& a->vfp == b->vfp && a->vs == b->vs && a->vbp == b->vbp;
+}
+
+static int
+addmode(Mode *m, int n, int max, Mode *new)
+{
+	int i;
+
+	for(i = 0; i < n; i++)
+		if(samemode(&m[i], new))
+			return n;
+	if(n < max)
+		m[n++] = *new;
+	return n;
+}
+
+/*
+ * The CEA extension's Video Data Block (tag 2) and YCbCr 4:2:0 Video
+ * Data Block (extended tag 0x0E) carry short video descriptors.  Only
+ * the VICs in ceavics[] are returned, plus any detailed timings in the
+ * extension.  e points at the base block; n is the bytes available.
+ */
+int
+edidcea(uchar *e, int n, Mode *m, int max)
+{
+	uchar *b, *end;
+	int i, len, tag, vic, dtoff, count, nm;
+	CeaVic *cm;
+
+	if(n < 256 || e[0x80] != 0x02)
+		return 0;
+	dtoff = e[0x82];
+	if(dtoff < 4 || dtoff > 127)
+		return 0;
+	nm = 0;
+	end = e + 0x80 + dtoff;
+	for(b = e + 0x84; b < end; ){
+		tag = b[0] >> 5;
+		len = b[0] & 0x1F;
+		b++;
+		if(b + len > end)
+			break;
+		if(tag == 2 || (tag == 7 && len >= 1 && b[0] == 0x0E)){
+			for(i = tag == 2 ? 0 : 1; i < len; i++){
+				vic = b[i] & 0x7F;
+				for(cm = ceavics; cm < ceavics+nelem(ceavics); cm++)
+					if(cm->vic == vic)
+						nm = addmode(m, nm, max, &cm->m);
+			}
+		}
+		b += len;
+	}
+	count = (128 - dtoff) / 18;
+	if(count > 0 && nm < max)
+		nm += dtdmodes(e + 0x80, dtoff, count, m + nm, max - nm);
+	return nm;
+}
+
 /* none, left, inverted or right; called with drawlock held */
 char*
 screensettilt(char *name)

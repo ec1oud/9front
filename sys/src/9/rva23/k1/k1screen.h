@@ -1,16 +1,10 @@
 /*
  * K1 HDMI display: the mode and EDID interface shared by the board
- * driver, hdmi.c and #v.
+ * driver, hdmi.c and #v.  Mode comes from screenmode.h, which the
+ * including file must include first.
  */
-typedef struct Mode Mode;
-struct Mode
-{
-	int	clock;		/* kHz */
-	int	w, hfp, hs, hbp;
-	int	h, vfp, vs, vbp;
-};
+
 extern Mode	hdmimode;
-extern int	edidmodes(uchar*, Mode*, int);
 extern int	hdmisetmode(Mode*, uvlong);
 extern void	hdmiframeon(void);
 extern ulong	hdmiframes(void);

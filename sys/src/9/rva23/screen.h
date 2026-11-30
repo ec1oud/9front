@@ -2,6 +2,7 @@
  * screen.h -- the interface between the generic screen and the board
  * driver that programs the display.
  */
+#include "screenmode.h"
 
 /* devmouse.c */
 typedef struct Cursor Cursor;
