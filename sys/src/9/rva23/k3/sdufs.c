@@ -341,7 +341,10 @@ putbe32(uchar *p, u32int v)
 enum {
 	Maxutr		= 32,	/* NUTRS+1 from HCAP; K3 reset value 0x1f -> 32 slots */
 	Maxutmr		= 8,
-	Maxprd		= 1,	/* PRDT entries per command; 1 = single contiguous buffer */
+	Maxprd		= 8,	/* PRDT entries per command. One entry describes
+				 * at most 256 KiB (dbc is 18 bits wide), so
+				 * 8 entries cover SDmaxio (2 MiB) exactly. */
+	Prdmax		= 256*1024,	/* max bytes described by one PRDT entry */
 
 	/* Command descriptor layout, chosen by us (offsets are told to
 	 * hw via UTRD.RUO/RUL/PRDTO/PRDTL, so any 4-byte-aligned layout
@@ -381,8 +384,12 @@ struct Ctlr
 
 	Utrd	*utrl;		/* 1KB aligned, Maxutr entries */
 	uchar	*cmddesc[Maxutr];	/* per-slot command descriptor memory */
-	uchar	*scratchbuf;	/* page-sized DMA target for small reads --
-				 * see the comment above Scratchbufsize */
+	uchar	*scratchbuf[Maxutr];	/* per-slot DMA target for small reads
+				 * -- see the comment above Scratchbufsize.
+				 * One per slot: a single shared buffer
+				 * was visibly corrupting concurrent
+				 * small reads (two commands DMA'ing
+				 * into the same memory). */
 	uint	busy;		/* bitmap of slots pending */
 	uvlong	riotime_total;	/* accumulated ns spent inside ufsrio()'s
 				 * successful-return path, entry to exit */
@@ -429,9 +436,30 @@ struct Ctlr
 
 	SDev	*sdev;
 
+	/*
+	 * Resets rewrite the UTRL base registers and re-init the whole
+	 * device, so they must not run underneath a command that is still
+	 * in flight; that command would lose its descriptor or take its
+	 * timeout path and start a second, concurrent reset. iolock and
+	 * iowait guard nio (the number of commands touching the device,
+	 * nested REQUEST SENSE calls included), while resetting lets new
+	 * commands wait out a reset already under way.
+	 */
+	QLock	iolock;
+	Rendez	iowait;
+	int	nio;
+	int	resetting;
+	uint	resetgen;	/* bumped when a reset starts; see ufsrioreset */
+
 	uint 	nintr;	/* Interrupt counter */
 	volatile uint sentinelretries;	/* total retry-loop iterations across all reads */
 	volatile uint sentinelhits;	/* number of reads that needed >=1 retry */
+	uint	resets;	/* host resets performed */
+	uint	stuck;	/* completions that needed a resubmit */
+	uint	ocsreaps;	/* OCS re-reads after the doorbell cleared */
+	uint	respsucks;	/* OCS success but no response UPIU landed */
+	uint	resperrs;	/* response UPIU reported a target failure */
+	uint	shortxfer;	/* successful command with a residual */
 };
 
 #define HCR(c, r)	(*(u32int*)((c)->hcreg + (r)))
@@ -801,20 +829,19 @@ ufsinit(Ctlr *c)
 	 * either way; it does not fix or confirm the actual cause, which
 	 * remains open.
 	 */
-	c->scratchbuf = mallocalign(Scratchbufsize, 128, 0, 0);
-	if(c->scratchbuf == nil){
-		print("ufs: out of memory for scratch buffer\n");
+	for(i = 0; i < Maxutr; i++){
+		c->scratchbuf[i] = mallocalign(Scratchbufsize, 128, 0, 0);
+		if(c->scratchbuf[i] != nil)
+			continue;
+		print("ufs: out of memory for scratch buffers\n");
 		/* MEMORY LEAK FIX: see the matching comment above */
 		free(c->utrl);
 		c->utrl = nil;
-		/* With 'for' here:
-		*     0.02u 371.30s 371.36r    dd -if /dev/sd00/data ...
-		* I try the freecmddesc(c, Maxutr):
-		*     0.28u 484.85s 485.15r    dd -if /dev/sd00/data ...
-		*/
 		for(i = 0; i < Maxutr; i++){
 			free(c->cmddesc[i]);
 			c->cmddesc[i] = nil;
+			free(c->scratchbuf[i]);
+			c->scratchbuf[i] = nil;
 		}
 		return -1;
 	}
@@ -928,8 +955,10 @@ ufsinit(Ctlr *c)
 			free(c->cmddesc[i]);
 			c->cmddesc[i] = nil;
 		}
-		free(c->scratchbuf);
-		c->scratchbuf = nil;
+		for(i = 0; i < Maxutr; i++){
+			free(c->scratchbuf[i]);
+			c->scratchbuf[i] = nil;
+		}
 		return -1;
 	}
 	} /* end of for(pass...) */
@@ -1027,18 +1056,16 @@ ufswaitslot(Ctlr *c, int slot)
 	int i;
 
 	/*
-	 * RETRY CHAIN REDUCTION: fallback poll budget 10s->2s
-	 * (2000000->400000 iterations at 5us each). Confirmed via
-	 * isolated bisection to have zero effect on normal-operation
-	 * throughput (373.80s vs the 370.89s/373.77s baseline, well
-	 * within run-to-run variance) -- only matters on genuine
-	 * hardware failure, bounding recovery to seconds instead of
-	 * minutes.
+	 * RETRY CHAIN REDUCTION: fallback poll budget 10s->2s. Poll at a
+	 * 1us granule rather than 5us: a completed command is not noticed
+	 * until the next poll, so the old granule added up to 5us of pure
+	 * latency to every command. Only the wait's iteration count is
+	 * raised to keep the ~2s failure bound.
 	 */
-	for(i = 0; i < 400000; i++){
+	for(i = 0; i < 2000000; i++){
 		if((HCR(c, Rutrldbr) & (1<<slot)) == 0)
 			break;
-		microdelay(5);
+		microdelay(1);
 	}
 	if(HCR(c, Rutrldbr) & (1<<slot))
 		return -1;	/* timed out: slot never completed */
@@ -1140,6 +1167,15 @@ ufsslotfree(Ctlr *c, int slot)
  * a bounded number of times before treating a persistent 0xf as a
  * genuine fault; a real hw error code (0x1-0x7) or success (0x0) is
  * returned immediately on the first read.
+ *
+ * The invalidate is safe -- it can never discard another slot's dirty
+ * UTRD fields -- because every writer fills its UTRD and writebacks
+ * that line with the same lock held (see ufssubmit()/ufsrio()), so the
+ * line is clean whenever it is not being filled. The one remaining
+ * window is the reverse: a neighbor slot's writeback landing between
+ * the device's own dw2 write and the doorbell clear could put this
+ * slot's stale sentinel back in RAM, which shows up here as a stuck
+ * 0xf and is handled by the caller's resubmit, not silently.
  */
 static u32int
 ufsreapocs(Ctlr *c, Utrd *ut)
@@ -1153,14 +1189,22 @@ ufsreapocs(Ctlr *c, Utrd *ut)
 		ilock(c);
 		cachedinvse(ut, sizeof *ut);
 		dw2 = ut->dw2;
+		c->ocsreaps++;
 		iunlock(c);
 		if((dw2 & Ocsmask) != Ocsinvalid){
 			if(i > 0 && debug)
-				print("ufs: dw2 needed %d re-read(s) to settle "
-					"(%dus)\n", i, i*20);
+				print("ufs: dw2 needed %d re-read(s) to settle\n", i);
 			return dw2;
 		}
-		microdelay(20);
+		/*
+		 * The OCS write often lands only a few microseconds after the
+		 * doorbell clears, so the first re-reads use a 1us granule and
+		 * only fall back to 20us for a completion that is genuinely
+		 * slow. Keeping the early granule tight matters: this delay is
+		 * on every read's successful path whenever the first read
+		 * still saw the sentinel.
+		 */
+		microdelay(i < 10? 1 : 20);
 	}
 	/*
 	 * dw2 didn't settle within 1ms even on a single-hart boot, which
@@ -1190,12 +1234,50 @@ ufsreapocs(Ctlr *c, Utrd *ut)
 	return dw2;
 }
 
+/*
+ * ufsrespwait: wait until the device's Response UPIU for this slot has
+ * actually landed in memory. Seeing the OCS is not enough: the response
+ * UPIU is a separate DMA write, and reading it too early can return the
+ * previous command's response (the region is deliberately not zeroed at
+ * prep), i.e. a bogus residual or status -- a short-transfer error with
+ * no hardware fault behind it. The region is therefore pre-filled with
+ * 0xa5 before dispatch, and this waits for a response header for this
+ * slot with a sane residual. Returns 0 when ready, -1 after ~100ms.
+ */
 static int
-ufssubmit(Ctlr *c, int slot, uchar *respcopy)
+ufsrespwait(uchar *cd, int slot, int dlen)
+{
+	int i;
+	uchar *r;
+	u32int resid;
+
+	r = cd + RespUpiuOff;
+	for(i = 0; i < 1000; i++){
+		cachedinvse(r, RespUpiuLen);
+		resid = (r[12]<<24)|(r[13]<<16)|(r[14]<<8)|r[15];
+		if(r[0] == UpiuResponse && r[3] == slot
+		&& (dlen == 0 || (resid != 0xa5a5a5a5 && resid <= dlen)))
+			return 0;
+		microdelay(i < 10? 1 : 100);
+	}
+	return -1;
+}
+
+static int
+ufssubmit(Ctlr *c, int slot, uchar *respcopy, u32int *ocsp)
 {
 	uchar *cd = c->cmddesc[slot];
 	Utrd *ut = &c->utrl[slot];
 
+	/*
+	 * Two adjacent slots share one 64-byte cache line (the UTRD is 32
+	 * bytes), so the field writes and their writeback must be atomic
+	 * with respect to ufsreapocs()'s invalidate and the neighbor's own
+	 * fill -- otherwise a concurrent invalidate can discard a freshly
+	 * built UTRD and the device executes a garbage descriptor. See the
+	 * matching comment in ufsrio().
+	 */
+	ilock(c);
 	memset(ut, 0, sizeof *ut);
 	ut->dw0 = UtrdCTufs | UtrdIntr | UtrdDDnone;
 	ut->dw2 = Ocsinvalid;
@@ -1203,20 +1285,7 @@ ufssubmit(Ctlr *c, int slot, uchar *respcopy)
 	ut->ucdbau = (u32int)(PADDR(cd)>>32);
 	ut->ru = (RespUpiuLen/4) | ((RespUpiuOff/4)<<16);
 	ut->prdt = 0;
-
 	cachedwbse(cd, Cdbsize);
-	/*
-	 * sizeof(Utrd) is 32 bytes, so two adjacent slots in c->utrl
-	 * share a 64-byte cache line. cachedwbse/cachedinvse operate at
-	 * whole-cache-line granularity (see the r->data comment in
-	 * ufsrio below), so an invalidate on a neighboring slot running
-	 * concurrently on another hart could discard this slot's fields
-	 * before they ever reach RAM. Serialize the flush against any
-	 * other hart's cache maintenance on c->utrl with the same lock
-	 * that guards c->busy -- held only across the cache op itself,
-	 * not the doorbell/poll below.
-	 */
-	ilock(c);
 	cachedwbse(ut, sizeof *ut);
 	iunlock(c);
 	coherence();
@@ -1255,9 +1324,10 @@ ufssubmit(Ctlr *c, int slot, uchar *respcopy)
 					ufsrestorephy(c);
 					c->linereset = 0;
 				}
-				ut->dw2 = Ocsinvalid;
 				ilock(c);
+				ut->dw2 = Ocsinvalid;
 				cachedwbse(ut, sizeof *ut);
+				c->stuck++;
 				iunlock(c);
 				coherence();
 				print("ufs: submit slot %d: resubmitting after "
@@ -1289,11 +1359,15 @@ ufssubmit(Ctlr *c, int slot, uchar *respcopy)
 			cachedinvse(cd + RespUpiuOff, RespUpiuLen);
 			memmove(respcopy, cd + RespUpiuOff, RespUpiuLen);
 		}
+		/* The slot is released here; the caller must not look at it
+		 * afterwards (another command may already own it), so hand
+		 * the completion code back instead. */
+		if(ocsp != nil)
+			*ocsp = dw2;
 		ufsslotfree(c, slot);
 		if((dw2 & Ocsmask) != Ocssuccess)
 			return -2;
 	}
-	cachedinvse(cd, Cdbsize);
 	return 0;
 }
 
@@ -1312,7 +1386,7 @@ ufsquery(Ctlr *c, uchar opcode, uchar idn, uchar index, uchar selector,
 	int slot, r;
 	uchar *cd;
 	Upiuhdr *cmd, *rsp;
-	u32int v;
+	u32int v, ocs;
 	uchar cdresp[RespUpiuLen];
 
 	if((slot = ufsslotalloc(c)) < 0){
@@ -1340,14 +1414,14 @@ ufsquery(Ctlr *c, uchar opcode, uchar idn, uchar index, uchar selector,
 	if(value != nil && opcode == QopWriteAttr)
 		putbe32(cd + CmdUpiuOff + 20, *value);
 
-	r = ufssubmit(c, slot, cdresp);
+	r = ufssubmit(c, slot, cdresp, &ocs);
 	if(r == -1){
 		print("ufs: ufsquery opcode=%#ux idn=%#ux TIMED OUT\n", opcode, idn);
 		return -1;
 	}
 	if(r == -2){
 		print("ufs: ufsquery opcode=%#ux idn=%#ux OCS error dw2=%#ux\n",
-			opcode, idn, c->utrl[slot].dw2);
+			opcode, idn, ocs);
 		return -1;
 	}
 
@@ -1379,6 +1453,7 @@ ufsnop(Ctlr *c)
 	int slot, r;
 	uchar *cd;
 	Upiuhdr *rsp;
+	u32int ocs;
 	uchar cdresp[RespUpiuLen];
 
 	if((slot = ufsslotalloc(c)) < 0){
@@ -1391,13 +1466,13 @@ ufsnop(Ctlr *c)
 	 * zero -- NOP OUT carries no meaningful payload of its own */
 	((Upiuhdr*)(cd + CmdUpiuOff))->transtype = UpiuNopout;
 
-	r = ufssubmit(c, slot, cdresp);
+	r = ufssubmit(c, slot, cdresp, &ocs);
 	if(r == -1){
 		print("ufs: ufsnop: TIMED OUT\n");
 		return -1;
 	}
 	if(r == -2){
-		print("ufs: ufsnop: OCS error dw2=%#ux\n", c->utrl[slot].dw2);
+		print("ufs: ufsnop: OCS error dw2=%#ux\n", ocs);
 		return -1;
 	}
 
@@ -1420,6 +1495,7 @@ ufsreaddesc(Ctlr *c, uchar idn, uchar index, uchar *buf, int len)
 	int slot, r, rlen;
 	uchar *cd;
 	Upiuhdr *cmd, *rsp;
+	u32int ocs;
 	uchar cdresp[RespUpiuLen];
 
 	if(len > RespUpiuLen - 32)
@@ -1442,14 +1518,14 @@ ufsreaddesc(Ctlr *c, uchar idn, uchar index, uchar *buf, int len)
 	cd[CmdUpiuOff+18] = len>>8;		/* Length field, big-endian u16 */
 	cd[CmdUpiuOff+19] = len;
 
-	r = ufssubmit(c, slot, cdresp);
+	r = ufssubmit(c, slot, cdresp, &ocs);
 	if(r == -1){
 		print("ufs: ufsreaddesc idn=%#ux TIMED OUT\n", idn);
 		return -1;
 	}
 	if(r == -2){
 		print("ufs: ufsreaddesc idn=%#ux OCS error dw2=%#ux\n",
-			idn, c->utrl[slot].dw2);
+			idn, ocs);
 		return -1;
 	}
 
@@ -2580,14 +2656,92 @@ sentinelcheck(uchar *p, int len)
 }
 
 /*
+ * ufsrioenter/ufsrioexit count the commands that are actually talking
+ * to the device; ufsrioreset uses that count to keep a full host reset
+ * from running underneath one of them. A reset rewrites the UTRL base
+ * registers and re-inits the device, so a command overlapping it would
+ * lose its descriptor, or take its timeout path and race into a second
+ * reset.
+ *
+ * tsleep with a short timeout is used rather than a wakeup-based
+ * rendezvous so that no wakeup can be lost between dropping iolock and
+ * sleeping; resets happen only after a failure, so the extra latency
+ * in that path does not matter.
+ */
+static uint
+ufsrioenter(Ctlr *c)
+{
+	uint gen;
+
+	qlock(&c->iolock);
+	while(c->resetting){
+		qunlock(&c->iolock);
+		tsleep(&c->iowait, return0, 0, 10);
+		qlock(&c->iolock);
+	}
+	gen = c->resetgen;
+	c->nio++;
+	qunlock(&c->iolock);
+	return gen;
+}
+
+static void
+ufsrioexit(Ctlr *c)
+{
+	int wake;
+
+	qlock(&c->iolock);
+	c->nio--;
+	wake = c->resetting;
+	qunlock(&c->iolock);
+	if(wake)
+		wakeup(&c->iowait);
+}
+
+/*
+ * Reset only if no other failure has done so since this command
+ * entered (resetgen is captured by ufsrioenter), and only once every
+ * command already in flight has left (nio == 0). Commands that arrive
+ * while resetting is set wait in ufsrioenter.
+ */
+static void
+ufsrioreset(Ctlr *c, uint gen)
+{
+	qlock(&c->iolock);
+	if(c->resetgen != gen || c->resetting){
+		qunlock(&c->iolock);
+		return;
+	}
+	c->resetting = 1;
+	while(c->nio != 0){
+		qunlock(&c->iolock);
+		tsleep(&c->iowait, return0, 0, 10);
+		qlock(&c->iolock);
+	}
+	c->resetgen++;
+	c->resets++;
+	qunlock(&c->iolock);
+	ufshostreset(c);
+	qlock(&c->iolock);
+	c->resetting = 0;
+	qunlock(&c->iolock);
+	wakeup(&c->iowait);
+}
+
+/*
  * ufsrio: wrap a SCSI CDB into a Command UPIU + PRDT inside the
  * slot's command descriptor, ring the doorbell, poll for completion,
  * and pull the SCSI status/sense out of the response. This is the
  * SDifc.rio entry point (see sdufsifc below) -- called once per SCSI
  * command by sdscsi.c's scsiverify()/scsionline()/scsibio().
+ * The nested flag marks the REQUEST SENSE call made from the sense
+ * handling below: it takes part in the reset exclusion count like any
+ * other command, but must never start a reset itself, because the
+ * command that issued it is still counted on the same stack and the
+ * reset would wait for it forever.
  */
 static int
-ufsrio(SDreq *r)
+ufsrio1(SDreq *r, int nested)
 {
 	Ctlr *c = r->unit->dev->ctlr;
 	int slot;
@@ -2600,6 +2754,9 @@ ufsrio(SDreq *r)
 				 * mitigation below */
 	int dmalen;		/* real capacity backing dmatarget */
 	int usescratch;
+	int nprd, chunk, left;
+	uchar *dp;
+	uint gen;
 	uvlong t0, hz, twaitstart, tpoststart;
 	/*
 	 * TIMING INSTRUMENTATION: measure where per-command latency goes,
@@ -2613,6 +2770,10 @@ ufsrio(SDreq *r)
 	 * primitive used throughout Plan 9/9front); flag if it doesn't
 	 * compile so we can substitute todget() or another primitive.
 	 */
+	if(r->clen > CdbMaxlen)
+		error("ufs: cdb too long, no EHS support");
+
+	gen = ufsrioenter(c);
 	t0 = fastticks(&hz);
 
 	coherence();	/* pair with the write-side fence in ufsintr(), see
@@ -2623,32 +2784,32 @@ ufsrio(SDreq *r)
 		ufsrestorephy(c);
 	}
 
-	if(r->clen > CdbMaxlen)
-		error("ufs: cdb too long, no EHS support");
-
 	ilock(c);
 	for(slot = 0; slot < Maxutr; slot++)
 		if((c->busy & (1<<slot)) == 0)
 			break;
 	if(slot == Maxutr){
 		iunlock(c);
-		error("ufs: no free slots");
+		ufsrioexit(c);
+		print("ufs: no free slots\n");
+		r->status = SDcheck;
+		return SDcheck;
 	}
 	c->busy |= 1<<slot;
 	iunlock(c);
 
 	cd = c->cmddesc[slot];
 	/*
-	 * Narrowed from memset(cd, 0, Cdbsize) (the whole command
-	 * descriptor) to just the Command UPIU region: RespUpiuOff..
-	 * PrdtOff (the Response UPIU) is device-write-only -- we never
-	 * read stale content there, always invalidate-then-read fresh
-	 * after completion, so zeroing it here is pure waste. PrdtOff..
-	 * Cdbsize (the PRDT) gets every one of its fields explicitly set
-	 * below, including the reserved one (prd->rsvd = 0) that used to
-	 * rely on this memset -- see that assignment's own comment.
+	 * The Command UPIU region is zeroed, but the Response UPIU region
+	 * (RespUpiuOff..PrdtOff) is filled with 0xa5 instead of zero: the
+	 * device's response is a separate DMA write that can land after the
+	 * OCS, and without a sentinel an early read would return the previous
+	 * command's response, whose stale residual or status is
+	 * indistinguishable from a real one. See ufsrespwait(). The PRDT
+	 * fields are all set explicitly below.
 	 */
 	memset(cd, 0, CmdUpiuLen);
+	memset(cd + RespUpiuOff, 0xa5, RespUpiuLen);
 
 	cmd = (Upiuhdr*)(cd + CmdUpiuOff);
 	cmd->transtype = UpiuCommand;
@@ -2664,8 +2825,8 @@ ufsrio(SDreq *r)
 	cmd->lun = r->lun;	/* SDreq carries the actual SCSI LUN;
 				 * unit->subno is the SDunit index within
 				 * this SDev, not the LUN */
-	/* tasktag = slot number (this driver only ever has one slot
-	 * outstanding at a time). */
+	/* tasktag = slot number; the device echoes it in the response,
+	 * where ufsrespwait() uses it to recognise this command's UPIU. */
 	cmd->tasktag = slot;
 	cmd->iid_cmdset = CmdsetScsi;
 	putbe32(cd + CmdUpiuOff + OffExpXferLen, r->dlen);
@@ -2690,22 +2851,36 @@ ufsrio(SDreq *r)
 		 * needs to become visible to the CPU here.
 		 */
 		usescratch = !r->write && r->dlen <= Scratchbufsize &&
-			c->scratchbuf != nil;
-		dmatarget = usescratch? c->scratchbuf : r->data;
+			c->scratchbuf[slot] != nil;
+		dmatarget = usescratch? c->scratchbuf[slot] : r->data;
 		dmalen = usescratch? Scratchbufsize : r->dlen;
 
-		prd->dbaddr = (u32int)PADDR(dmatarget);
-		prd->dbaddru = (u32int)(PADDR(dmatarget)>>32);
-		prd->rsvd = 0;		/* explicit now -- the memset(cd, 0, Cdbsize)
-					 * that used to zero this along with
-					 * everything else has been narrowed to
-					 * skip the PRDT region entirely, see the
-					 * dispatch comment further up */
-		prd->dbc = dmalen - 1;
+		/*
+		 * One PRDT entry describes at most 256 KiB (dbc is only 18
+		 * bits wide), so split the buffer into up to Maxprd
+		 * contiguous chunks. A single entry used to have dbc
+		 * silently truncated for anything larger, which truncated
+		 * the transfer as well.
+		 */
+		if(dmalen > Maxprd*Prdmax){
+			print("ufs: rio slot %d: transfer %d > %d bytes, "
+				"truncating PRDT\n", slot, dmalen, Maxprd*Prdmax);
+			dmalen = Maxprd*Prdmax;
+		}
+		for(nprd = 0, dp = dmatarget, left = dmalen; left > 0; nprd++){
+			chunk = left > Prdmax? Prdmax : left;
+			prd[nprd].dbaddr = (u32int)PADDR(dp);
+			prd[nprd].dbaddru = (u32int)(PADDR(dp)>>32);
+			prd[nprd].rsvd = 0;	/* not covered by the narrowed
+						 * memset(cd, 0, CmdUpiuLen) */
+			prd[nprd].dbc = chunk - 1;
+			dp += chunk;
+			left -= chunk;
+		}
 		if(debug)
-			print("ufs: rio PRDT: dmatarget VA=%#p PADDR=%#p dbc=%d "
-				"(scratch=%d)\n", dmatarget, (void*)PADDR(dmatarget),
-				prd->dbc, usescratch);
+			print("ufs: rio PRDT: dmatarget VA=%#p PADDR=%#p len=%d "
+				"nprd=%d (scratch=%d)\n", dmatarget,
+				(void*)PADDR(dmatarget), dmalen, nprd, usescratch);
 		/*
 		 * Sentinel: a known value that allows detection that the memory
 		 * has not been modified.
@@ -2779,9 +2954,25 @@ ufsrio(SDreq *r)
 		usescratch = 0;
 		dmatarget = nil;
 		dmalen = 0;
+		nprd = 0;
 	}
 
 	ut = &c->utrl[slot];
+	/*
+	 * The UTRD is 32 bytes, so two adjacent slots share one 64-byte
+	 * cache line, and cachedwbse()/cachedinvse() work on whole lines.
+	 * Both the field writes and their writeback therefore have to
+	 * happen under the lock that also guards ufsreapocs()'s invalidate
+	 * and the other slot's own fill: if the neighbor invalidated this
+	 * line between our stores and their writeback, our (dirty) UTRD
+	 * could be discarded, and the device would then fetch a stale or
+	 * garbled descriptor -- a wrong PRDT address or length, i.e.
+	 * silent corruption at an unrelated RAM address. Holding the lock
+	 * across the fill makes the line clean whenever it is not being
+	 * written, which is what makes the invalidate in ufsreapocs()
+	 * safe.
+	 */
+	ilock(c);
 	memset(ut, 0, sizeof *ut);
 	ut->dw0 = UtrdCTufs | UtrdIntr |
 		(r->dlen == 0? UtrdDDnone : r->write? UtrdDDwrite : UtrdDDread);
@@ -2795,7 +2986,9 @@ ufsrio(SDreq *r)
 	 * hold LENGTH and the HIGH 16 bits hold OFFSET, for both fields.
 	 */
 	ut->prdt = r->dlen?
-		(Maxprd | ((PrdtOff/4)<<16)) : 0;
+		(nprd | ((PrdtOff/4)<<16)) : 0;
+	cachedwbse(ut, sizeof *ut);
+	iunlock(c);
 
 	/*
 	 * DMA cache maintenance: the UFSHC DMA-fetches the UTRD array and
@@ -2808,25 +3001,15 @@ ufsrio(SDreq *r)
 	 * request, the caller's data buffer also needs writing back.
 	 */
 	/*
-	 * Split into two calls instead of one cachedwbse(cd, Cdbsize):
-	 * skips flushing RespUpiuOff..PrdtOff (the Response UPIU, 64
-	 * bytes) entirely -- that region is never written by the CPU
-	 * before dispatch (device-write-only, see the memset comment
-	 * above), so there's nothing there worth writing back yet.
+	 * Two calls, covering only what the CPU wrote before dispatch: the
+	 * Command UPIU and the 0xa5 Response UPIU sentinel share the first
+	 * cache lines, then the PRDT. (The UTRD was written back under the
+	 * lock above.) The sentinel has to reach RAM too, or the device's
+	 * response would overwrite a stale CPU copy rather than the
+	 * pattern ufsrespwait() looks for.
 	 */
-	cachedwbse(cd, CmdUpiuLen);
+	cachedwbse(cd, PrdtOff);
 	cachedwbse(cd + PrdtOff, Cdbsize - PrdtOff);
-	/*
-	 * sizeof(Utrd) is 32 bytes, half a 64-byte cache line, so two
-	 * adjacent slots in c->utrl share a line. Serialize THIS
-	 * writeback against any other hart's cachedinvse() on the
-	 * neighboring slot (see the matching lock in ufssubmit() and
-	 * below in this function) so an invalidate elsewhere can never
-	 * discard these fields before they reach RAM.
-	 */
-	ilock(c);
-	cachedwbse(ut, sizeof *ut);
-	iunlock(c);
 	/*
 	 * r->data (for writes, up to the full transfer size) does NOT
 	 * share a cache line with anything of ours, so it never needed
@@ -2911,9 +3094,16 @@ ufsrio(SDreq *r)
 					ufsrestorephy(c);
 					c->linereset = 0;
 				}
-				ut->dw2 = Ocsinvalid;
+				/*
+				 * Forget the previous attempt's response, so
+				 * ufsrespwait() cannot accept it as this attempt's.
+				 */
+				memset(cd + RespUpiuOff, 0xa5, RespUpiuLen);
+				cachedwbse(cd + RespUpiuOff, RespUpiuLen);
 				ilock(c);
+				ut->dw2 = Ocsinvalid;
 				cachedwbse(ut, sizeof *ut);
+				c->stuck++;
 				iunlock(c);
 				coherence();
 				if (debug)
@@ -2925,20 +3115,42 @@ ufsrio(SDreq *r)
 						"for completion (retry)\n", slot);
 			}
 			dw2 = ufsreapocs(c, ut);
-			if((dw2 & Ocsmask) != Ocsinvalid)
+			if((dw2 & Ocsmask) == Ocsinvalid)
+				continue;
+			if(ufsrespwait(cd, slot, r->dlen) == 0)
 				break;
+			/*
+			 * The OCS says the command completed, but its Response
+			 * UPIU never became visible. Resubmit, exactly as for a
+			 * lost OCS: the command has finished, so re-executing it
+			 * is idempotent and the next attempt writes a fresh
+			 * response.
+			 */
+			c->respsucks++;
+			print("ufs: rio slot %d: OCS ok but no response UPIU, "
+				"resubmitting\n", slot);
+			dw2 = Ocsinvalid;
 		}
 
-		ilock(c);
-		c->busy &= ~(1<<slot);
-		iunlock(c);
 		if(debug)
 			print("ufs: rio slot %d done (polled), dw2=%#ux\n", slot, dw2);
 
+		/*
+		 * NB: the slot stays busy until the very end of this function.
+		 * Everything below (the response UPIU parse, the REQUEST SENSE
+		 * follow-up, r->rlen) still reads this slot's command
+		 * descriptor, and that follow-up issues a second command;
+		 * freeing the slot here would let another hart -- or the
+		 * follow-up itself -- reallocate it and overwrite cd before
+		 * this command's own response had been consumed.
+		 */
 		if((dw2 & Ocsmask) != Ocssuccess){
 			print("ufs: rio slot %d OCS error dw2=%#ux\n", slot, dw2);
 			r->status = SDcheck;
-			ufshostreset(c);
+			ufsslotfree(c, slot);
+			ufsrioexit(c);
+			if(!nested)
+				ufsrioreset(c, gen);
 			return SDcheck;
 		}
 	}
@@ -2950,7 +3162,7 @@ ufsrio(SDreq *r)
 	 *
 	 * cd is fine with a plain invalidate: a dedicated, appropriately-
 	 * sized buffer we allocated ourselves (mallocalign), not sharing
-	 * cache lines with unrelated data. c->scratchbuf (when usescratch)
+	 * cache lines with unrelated data. c->scratchbuf[slot] (when usescratch)
 	 * is the same kind of buffer, for the same reason.
 	 *
 	 * r->data, when used directly (usescratch==0, i.e. dlen >=
@@ -2989,6 +3201,29 @@ ufsrio(SDreq *r)
 		 * included.
 		 */
 		Upiuhdr *earlyrsp = (Upiuhdr*)(cd + RespUpiuOff);
+		if(earlyrsp->response != 0){
+			/*
+			 * The device rejected the command (UPIU response
+			 * 0x1-0x3, e.g. target failure). Neither the SCSI
+			 * status byte nor the data buffer is meaningful then,
+			 * so never let this look like a successful transfer
+			 * of a stale or empty buffer.
+			 */
+			print("ufs: rio slot %d UPIU response=%#ux status=%#ux\n",
+				slot, earlyrsp->response, earlyrsp->status);
+			c->resperrs++;
+			r->status = SDcheck;
+			memset(r->sense, 0, sizeof r->sense);
+			r->sense[0] = 0x70;			/* current error, fixed format */
+			r->sense[2] = 0x04;			/* sense key: HARDWARE ERROR */
+			r->sense[7] = 10;			/* additional sense length */
+			r->sense[12] = 0x44;			/* ASC: internal target failure */
+			r->sense[13] = 0x00;			/* ASCQ */
+			r->flags |= SDvalidsense;
+			ufsslotfree(c, slot);
+			ufsrioexit(c);
+			return SDcheck;
+		}
 		if(r->dlen && !r->write && earlyrsp->status != ScsiStatusCheck){
 		/*
 		 * Sentinel check: reports whether the mitigation above still
@@ -3052,6 +3287,8 @@ ufsrio(SDreq *r)
 			r->sense[12] = 0x44;			/* ASC: internal target failure */
 			r->sense[13] = 0x00;			/* ASCQ */
 			r->flags |= SDvalidsense;
+			ufsslotfree(c, slot);
+			ufsrioexit(c);
 			return SDcheck;
 		}
 		if(usescratch)
@@ -3072,6 +3309,23 @@ ufsrio(SDreq *r)
 				"status=%#ux residual=%ud (requested dlen=%d)\n",
 				slot, rsp->transtype, rsp->response, rsp->status,
 				residual, r->dlen);
+		if(residual != 0 && r->dlen != 0 && rsp->status == 0
+		&& (r->cmd[0] == 0x28 || r->cmd[0] == 0x2a
+		|| r->cmd[0] == 0x88 || r->cmd[0] == 0x8a)){
+			/*
+			 * A block READ/WRITE that transferred less
+			 * than was asked for. scsibio() turns this into
+			 * Eio, which gefs treats as fatal, so it must
+			 * never be silent. Other commands may legally
+			 * return less than their allocation length
+			 * (INQUIRY in particular), and CHECK CONDITION
+			 * reports the full residual by design.
+			 */
+			c->shortxfer++;
+			print("ufs: rio slot %d short %s: residual=%ud of %d "
+				"(cdb %#ux)\n", slot, r->write? "write": "read",
+				residual, r->dlen, r->cmd[0]);
+		}
 		if(rsp->status == 0 && r->cmd[0] == 0x12 /* INQUIRY */ && r->dlen >= 36){
 			uchar *id = r->data;
 			print("ufs: INQUIRY: vendor=\"%.8s\" product=\"%.16s\" rev=\"%.4s\"\n",
@@ -3138,7 +3392,7 @@ ufsrio(SDreq *r)
 				sr.data = sensebuf;
 				sr.dlen = 18;
 				sr.write = 0;
-				ufsrio(&sr);
+				ufsrio1(&sr, 1);
 				print("ufs: REQUEST SENSE follow-up: status=%#ux "
 					"respcode=%#ux key=%#ux asc=%#ux ascq=%#ux raw:",
 					sr.status, sensebuf[0], sensebuf[2]&0x0f,
@@ -3160,12 +3414,16 @@ ufsrio(SDreq *r)
 				memmove(r->sense, sensebuf, 18);
 				r->flags |= SDvalidsense;
 				/*
-				 * Do NOT add a recursive retry here: tried once,
-				 * caused real memory corruption on hardware when
-				 * combined with the REQUEST SENSE sub-call above
-				 * also being on the stack. ufsrio()'s own loop-based
-				 * retry wrapper (see below) is the safe place for
-				 * any future retry logic.
+				 * This one sub-call is safe now, unlike when the
+				 * "memory corruption on hardware" above was
+				 * observed: the outer command's slot is still
+				 * busy (it is freed only at the end of ufsrio()),
+				 * so the sub-call cannot reallocate it and
+				 * overwrite this call's response UPIU, and the
+				 * DMA target is this sub-call's own slot scratch
+				 * buffer rather than a shared one or the stack.
+				 * Still no deeper recursion: depth is capped at
+				 * two by the cmd[0] != 0x03 test above.
 				 */
 			} else {
 				/* embedded sense was present -- pass it through as-is */
@@ -3194,7 +3452,15 @@ ufsrio(SDreq *r)
 		c->postcmds++;
 		iunlock(c);
 	}
+	ufsslotfree(c, slot);
+	ufsrioexit(c);
 	return SDok;
+}
+
+static int
+ufsrio(SDreq *r)
+{
+	return ufsrio1(r, 0);
 }
 
 /*
@@ -3288,6 +3554,12 @@ ufsrctl(SDunit *unit, char *p, char *e)
 	p = seprint(p, e, "nintr %ud\n", c->nintr);
 	p = seprint(p, e, "sentinelhits %ud\n", c->sentinelhits);
 	p = seprint(p, e, "sentinelretries %ud\n", c->sentinelretries);
+	p = seprint(p, e, "resets %ud\n", c->resets);
+	p = seprint(p, e, "stuck %ud\n", c->stuck);
+	p = seprint(p, e, "ocsreaps %ud\n", c->ocsreaps);
+	p = seprint(p, e, "respsucks %ud\n", c->respsucks);
+	p = seprint(p, e, "resperrs %ud\n", c->resperrs);
+	p = seprint(p, e, "shortxfer %ud\n", c->shortxfer);
 	/*
 	 * Live UniPro link-mode query, no I/O stress test needed: read
 	 * directly via DME_GET, safe to call at any time. PA_TXGEAR/
