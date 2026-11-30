@@ -73,3 +73,14 @@ All C written for 9front **must follow the Plan 9 C style** (`style(6)`,
 - Short lowercase identifiers, no camelCase. Kernel errors via
   `error()`/`waserror()`/`poperror()`; user space via `werrstr()`/`sysfatal()`.
 - Match the conventions of the file being edited.
+
+## Commit messages
+
+- Try to keep the first line (summary) less than 72 characters
+- Word-wrap the rest of the commit message at column 72; try to adjust
+  text to avoid breaking lines too early, within reason
+- If a patch adjusts something that was wrong earlier, and it's clear
+  which patch got it wrong, add Amends <hash>. Reference the hash
+  (separately or in prose) when something is being extended or continued.
+- Explain reasoning thoroughly but succinctly, including details that
+  might have been omitted from code comments
