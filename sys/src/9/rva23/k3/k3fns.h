@@ -14,6 +14,15 @@ extern void i2ck3faninit(void);
 
 /* DP1 framebuffer: Pico-ITX, and the CoM260 IFX carrier */
 extern void dpuk3(void);
-extern uvlong dpuk3fbaddr(void);
+extern uvlong dpuk3fbaddr(int, int, int);
 extern void* dpuk3fbkaddr(void);
 extern void dpuk3com260(void);
+
+/*
+ * Framebuffer reservation (dpuk3fbaddr).  3840x2160 XRGB8888 needs
+ * ~31.6MiB; reserve enough for the largest mode the DPU can scan out,
+ * with headroom.
+ */
+enum {
+	FbReserve	= 64*1024*1024,
+};

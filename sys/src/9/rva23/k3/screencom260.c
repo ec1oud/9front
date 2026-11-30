@@ -25,6 +25,7 @@
 #include "dat.h"
 #include "fns.h"
 #include "k3fns.h"
+#include "../screenmode.h"
 #include "../port/error.h"
 
 /*
@@ -42,6 +43,93 @@ static int dpuk3linktrain(void);
 static int dpuk3auxread(ulong dpcdaddr, uchar *buf, int len);
 static int dpuk3auxwrite(ulong dpcdaddr, uchar *buf, int len);
 static void dpuk3mode(uvlong addr, ulong stride);
+static void dpuk3choosemode(void);
+static int dpuk3setlink(int clock);
+static char* k3setmode(Mode*);
+static void k3screenops(void);
+
+/*
+ * The timing the DPU and DP program.  dpuk3choosemode() replaces it
+ * with an EDID timing when the sink offers one this driver can drive;
+ * the default is the working 1920x1080@60.
+ */
+static Mode dpumode = {
+	148500, 1920, 88, 44, 148, 1080, 4, 5, 36
+};
+
+/* what the sink's EDID offered, kept for #v/edid and #v/modes */
+static uchar k3edid[256];
+static int k3edidn;
+static Mode k3modes[8];
+static int k3nmodes;
+
+/*
+ * Link and PLL settings that go with dpumode.  These are the vendor's
+ * values (spacemit_inno_dp.c): the pixel PLL and the core/link PLL must
+ * be reprogrammed with the timing, and the DPU takes its pixel clock
+ * from the PREPLL through the DP1 pxclk mux.  The pixel PLL's prediv,
+ * fbdiv and divp are the same for these clocks; only divaux changes.
+ * 297MHz needs HBR2 (5.4Gbps) x2 for 24bpp RGB; 594MHz needs x4.
+ */
+static int	linkrate = 2700000;	/* kHz */
+static uchar	linkbw = 0x0A;		/* DPCD 0x100: 0x0A=2.7G, 0x14=5.4G */
+static int	phyrate = 1;		/* PHY_RATE: 1=HBR, 2=HBR2 */
+static int	lanes = 2;		/* link lanes */
+static int	pixdivaux = 8;		/* PREPLL PRECLK_DIVAUX */
+static int	corevcodiv8 = 1;	/* COREPLL VCOCLK_DIV8_EN */
+static int	corepostdiven = 1;	/* COREPLL POSTDIVEN */
+static int	coreclk16m = 21;	/* COREPLL CLKDIV_16M */
+static QLock	linklock;		/* serialize mode changes and link retrains */
+
+static int
+clockfits(int clock)
+{
+	switch(clock){
+	case 148500:
+	case 297000:
+	case 594000:
+		return 1;
+	}
+	return 0;
+}
+
+static int
+dpuk3setlink(int clock)
+{
+	switch(clock){
+	case 148500:	/* 1920x1080@60: HBR, 2.7Gbps x2 */
+		pixdivaux = 8;
+		linkrate = 2700000;
+		linkbw = 0x0A;
+		phyrate = 1;
+		lanes = 2;
+		corevcodiv8 = 1;
+		corepostdiven = 1;
+		coreclk16m = 21;
+		return 0;
+	case 297000:	/* 3840x2160@30: HBR2, 5.4Gbps x2 */
+		pixdivaux = 4;
+		linkrate = 5400000;
+		linkbw = 0x14;
+		phyrate = 2;
+		lanes = 2;
+		corevcodiv8 = 0;
+		corepostdiven = 0;
+		coreclk16m = 42;
+		return 0;
+	case 594000:	/* 3840x2160@60: HBR2, 5.4Gbps x4 */
+		pixdivaux = 2;
+		linkrate = 5400000;
+		linkbw = 0x14;
+		phyrate = 2;
+		lanes = 4;
+		corevcodiv8 = 0;
+		corepostdiven = 0;
+		coreclk16m = 42;
+		return 0;
+	}
+	return -1;
+}
 
 /*
  * All enum blocks for this file, grouped here (matching the
@@ -395,17 +483,6 @@ enum {
 	 Misc0Rgb8bit	= 0x20,		/* confirmed: spacemit_inno_dp.c soc_dp_hw_set_msa_and_enable_video() format table */
 	DpNvidMisc1	= 0x022C,	/* nvid bits[31:8], misc1 bits[7:0] */
 
-	/* 1920x1080@60 -- must match dpuk3mode.c exactly */
-	ModeHactive	= 1920,
-	ModeVactive	= 1080,
-	ModeHfp		= 88,
-	ModeHsync	= 44,
-	ModeHbp		= 148,
-	ModeVfp		= 4,
-	ModeVsync	= 5,
-	ModeVbp		= 36,
-	ModeHtotal	= ModeHactive+ModeHfp+ModeHsync+ModeHbp,	/* 2200 */
-	ModeVtotal	= ModeVactive+ModeVfp+ModeVsync+ModeVbp,	/* 1125 */
 
 	/* soc_dp_encoder_enable() does a SECOND phy_power_off()->
 	 * reconfigure->phy_power_on() cycle at mode-enable time, on top
@@ -458,7 +535,6 @@ enum {
 	PllDsmPdValDm	= 1,
 	PllDiv5EnValDm	= 0,
 	PllDivmDm		= 0,
-	PllDivauxDm	= 8,
 	PllDivpDm		= 1,
 
 	MpllPredivDm	= 2,
@@ -466,9 +542,6 @@ enum {
 	MpllDacPdValDm	= 1,
 	MpllDsmPdValDm	= 1,
 	MpllPostdivRegDm	= 0,
-	MpllPostdivEnValDm = 1,
-	MpllVcoclkDiv8EnValDm = 1,
-	MpllClkdiv16mDm	= 21,
 
 	XmitEnableShiftDm	= 17,
 	NumLanesShiftDm	= 5,
@@ -485,24 +558,17 @@ enum {
 					 * same register as lanes/rate/xmit */
 	VidBistEn	= 0x0238,
 
-	/* TU (Transfer Unit) fields, computed by hand for this driver's
-	 * fixed case (148.5MHz pixel, HBR 2.7Gbps, 2 lanes, 24bpp RGB888,
-	 * 280-cycle hblank), following U-Boot's formula (inno_dp.c):
+	/* TU (Transfer Unit) fields, from U-Boot's inno_dp.c formula, with
+	 * the values computed for the current mode in dpuk3dp():
 	 *   tu = pixel_clk_khz*bpp*800 / (lanes*link_rate_khz), rounded
-	 *      = 148500*24*800 / (2*2700000) = 528 -> tu_int=52 tu_frac=8
-	 *   rd_thres = tu_int<6 ? 32 : (hblank<80 ? 12 : 16) = 16
-	 *   hb_num = hblank*link_rate_khz / (40*pixel_clk_khz), rounded = 127
-	 * Recompute these if the mode, lane count or link rate ever change. */
+	 *   rd_thres = tu_int<6 ? 32 : (hblank<80 ? 12 : 16)
+	 *   hb_num = hblank*link_rate_khz / (40*pixel_clk_khz), rounded */
 	DpTuReg		= 0x0218,
 	 TuIntShift	= 25,		/* bits[31:25] */
 	 TuFracShift	= 21,		/* bits[24:21] */
 	 InitThreshShift = 10,		/* bits[18:10] */
-	 TuInt		= 52,
-	 TuFrac		= 8,
-	 InitThresh	= 16,
 	DpHblankInterval = 0x0230,
 	 HblankIntervalShift = 16,	/* bits[31:16] */
-	 HblankLinkCyc	= 127,
 };
 
 /* DP1 AUX channel / DPCD access (dpuk3auxread/dpuk3auxwrite) -- native AUX registers */
@@ -546,6 +612,8 @@ enum {
 
 	AuxCmdWrite	= 8,	/* VESA DP AUX native write request type */
 	AuxCmdRead	= 9,	/* VESA DP AUX native read request type */
+	AuxCmdI2cWrite	= 0,	/* I2C-over-AUX write */
+	AuxCmdI2cRead	= 1,	/* I2C-over-AUX read */
 
 	AuxMaxLen	= 16,	/* hardware payload limit, 4 x 32-bit registers */
 	AuxTimeoutMs	= 200,	/* matches vendor driver's own retry timeout */
@@ -563,8 +631,6 @@ enum {
 	 TpsSel_SHIFT	= 25,
 	 TpsSelMask	= 0xF<<25,
 
-	Lanes		= 2,	/* fixed, matches dpuk3devinit.c */
-
 	/* DPCD offsets: plain VESA DisplayPort standard, not SoC/driver
 	 * specific */
 	DpcdTrainingAuxRdInterval = 0x0E,	/* within the 16-byte
@@ -573,6 +639,7 @@ enum {
 						 * locally here */
 	DpcdMaxLaneCount	= 0x02,
 	 Tps3SupportedBit	= 1<<6,
+	DpcdLinkBwSet		= 0x100,	/* DP_LINK_BW_SET, DP_LANE_COUNT_SET */
 	DpcdTrainingPatternSet	= 0x102,
 	DpcdTrainingLane0Set	= 0x103,
 	DpcdLane01Status	= 0x202,
@@ -672,29 +739,29 @@ enum {
 	  SceneCtrl3Val	= 0x821,
 	 SceneCtrl4	= 0x10,		/* reg_4: sw_start[0] */
 
-	/* 1920x1080@60, confirmed live on this board's DP-1 */
-	ModeHactiveMd	= 1920,
-	ModeVactiveMd	= 1080,
-	ModeHfpMd		= 88,
-	ModeHsyncMd	= 44,
-	ModeHbpMd		= 148,
-	ModeVfpMd		= 4,
-	ModeVsyncMd	= 5,
-	ModeVbpMd		= 36,
-
-	/* XRGB8888: 4 bytes/pixel, no padding -- what dpuk3() passes as
-	 * dpuk3mode()'s stride argument, and what FbReserve below (and
-	 * dpuk3fbaddr()'s own comment) size the framebuffer for */
-	ModeBppMd	= 4,
-	ModeStrideMd	= ModeHactiveMd*ModeBppMd,
 };
 
-/* Framebuffer physical memory reservation (dpuk3fbaddr) -- reservation size constant */
-enum {
-	/* 1920x1080 XRGB8888 needs ~7.91MiB (1920*1080*4 = 8294400 bytes);
-	 * round up to a clean, page-aligned reservation */
-	FbReserve	= 8*1024*1024,
-};
+/*
+ * The DP sink can drop HPD and lose link alignment after the initial
+ * training (the AIBOX's DP-to-HDMI bridge does this when the HDMI side
+ * renegotiates).  Nothing in the controller retrains on its own, so poll
+ * the link status and run the setup again when it is gone.
+ */
+static void
+dpuk3monitor(void*)
+{
+	uchar dpcd[6];
+
+	for(;;){
+		delay(1000);
+		qlock(&linklock);
+		if(dpuk3auxread(0x200, dpcd, sizeof dpcd) < 0 || dpcd[2] == 0){
+			print("dpuk3: link lost, retraining\n");
+			dpuk3dp();
+		}
+		qunlock(&linklock);
+	}
+}
 
 /*
  * the whole DP1 pipeline, from the CoM260 module's init;
@@ -715,9 +782,14 @@ dpuk3com260(void)
 	dpuk3init();
 
 	dpuk3devinit();
-	fbaddr = dpuk3fbaddr();
-	dpuk3mode(fbaddr, ModeStrideMd);
+	dpuk3choosemode();
+	if(dpuk3setlink(dpumode.clock) < 0)
+		print("dpuk3: no link config for %d kHz\n", dpumode.clock);
+	fbaddr = dpuk3fbaddr(dpumode.w, dpumode.h, dpumode.w*4);
+	dpuk3mode(fbaddr, dpumode.w*4);
 	dpuk3dp();
+	k3screenops();
+	kproc("dpuk3mon", dpuk3monitor, nil);
 }
 
 
@@ -1257,9 +1329,9 @@ dpuk3devinit(void)
  * Register source: Linux drivers/gpu/drm/spacemit/spacemit_inno_dp.h,
  * SOC_DPTX_* macros. Physical base dp1@cac88000.
  *
- * The mode is the same fixed 1920x1080@60 as dpuk3mode.c (must
- * match -- this only describes the identical timing the DPU/TMG side
- * is already generating, it does not resynthesize the pixel clock).
+ * The timing comes from dpumode, which dpuk3choosemode() picks from
+ * EDID at boot. This only describes the timing the DPU/TMG side is
+ * already generating; it does not resynthesize the pixel clock.
  * Hsync/Vsync polarity is written as 1/1 unconditionally, matching
  * soc_dp_hw_set_msa_and_enable_video()'s real runtime behavior (it
  * computes a mode-flag-dependent value first, then unconditionally
@@ -1282,8 +1354,8 @@ wrDpMain(int off, ulong v)
 }
 
 /*
- * Describe the (already-running) 1920x1080@60 timing to the DP1
- * controller's MSA registers and (re-)enable the video stream.
+ * Describe the current dpumode timing to the DP1 controller's MSA
+ * registers and (re-)enable the video stream.
  * Does not touch the PHY, link rate, lane count, or run any
  * training -- see file header.
  */
@@ -1298,7 +1370,7 @@ static void
 dpuk3phycycle(void)
 {
 	ulong v;
-	int tries;
+	int tries, lc;
 
 	/* re-assert the pxclk mux-select bit, matching
 	 * soc_dp_encoder_enable()'s own re-write of it every mode-enable
@@ -1321,11 +1393,13 @@ dpuk3phycycle(void)
 	wrDpMain(DpResetCtrlRegDm, rdDpMain(DpResetCtrlRegDm)&~AuxResetBitDm);
 	delay(2);
 
-	/* reconfigure: same lane/rate fields, same PLL divider values as
-	 * dpuk3devinit.c -- see that file for how these were derived */
+	/* reconfigure: the lane count, rate and PLL settings dpuk3setlink()
+	 * chose for dpumode.  Only divaux, the core PLL enables and the 16M
+	 * divider change between the timing sets. */
+	lc = lanes == 4 ? 2 : lanes == 2 ? 1 : 0;
 	v = rdDpMain(DpPhyifCtrlRegDm);
-	v = (v & ~(3<<NumLanesShiftDm)) | (1<<NumLanesShiftDm);	/* 2 lanes */
-	v = (v & ~(3<<PhyRateShiftDm)) | (1<<PhyRateShiftDm);	/* HBR 2.7Gbps */
+	v = (v & ~(3<<NumLanesShiftDm)) | (lc<<NumLanesShiftDm);
+	v = (v & ~(3<<PhyRateShiftDm)) | (phyrate<<PhyRateShiftDm);
 	wrDpMain(DpPhyifCtrlRegDm, v);
 
 	v = (PllPredivDm<<PllPrediv_SHIFTDm)
@@ -1335,7 +1409,7 @@ dpuk3phycycle(void)
 		| (PllDsmPdValDm ? PllDsmPdDm : 0)
 		| PllDownspreadBitDm | PllDisableSscgBitDm;
 	wrDpMain(PrePll0RegDm, v);
-	wrDpMain(PrePll1RegDm, (PllDivmDm<<PllDivm_SHIFTDm) | (PllDivauxDm<<PllDivaux_SHIFTDm));
+	wrDpMain(PrePll1RegDm, (PllDivmDm<<PllDivm_SHIFTDm) | (pixdivaux<<PllDivaux_SHIFTDm));
 	wrDpMain(PrePll2RegDm, (PllDiv5EnValDm ? PllDiv5EnDm : 0) | (PllDivpDm<<PllDivp_SHIFTDm) | PrePllDpEnBitDm);
 	wrDpMain(PrePll3RegDm, 0);
 	wrDpMain(PrePll0RegDm, v | PllOutputNormalDm);
@@ -1349,17 +1423,17 @@ dpuk3phycycle(void)
 	wrDpMain(CorePll0RegDm, v | MpllPdDm);
 	delay(2);
 	wrDpMain(CorePll1RegDm, 0);
-	wrDpMain(CorePll2RegDm, (MpllVcoclkDiv8EnValDm ? MpllVcoclkDiv8EnDm : 0)
-		| (MpllPostdivEnValDm ? MpllPostdivEnDm : 0)
+	wrDpMain(CorePll2RegDm, (corevcodiv8 ? MpllVcoclkDiv8EnDm : 0)
+		| (corepostdiven ? MpllPostdivEnDm : 0)
 		| (MpllPostdivRegDm<<MpllPostdiv_SHIFTDm));
-	wrDpMain(CorePll3RegDm, MpllClkdiv16mDm<<MpllClkdiv16m_SHIFTDm);
+	wrDpMain(CorePll3RegDm, coreclk16m<<MpllClkdiv16m_SHIFTDm);
 	wrDpMain(PrePll2RegDm, rdDpMain(PrePll2RegDm) | PrePllLockBypenDm);
 	wrDpMain(CorePll0RegDm, v);
 	delay(2);
 
 	/* power on: re-enable transmitter, confirm both PLLs lock again */
 	v = rdDpMain(DpPhyifCtrlRegDm);
-	v = (v & ~(0xFul<<XmitEnableShiftDm)) | (3<<XmitEnableShiftDm);	/* 2 lanes */
+	v = (v & ~(0xFul<<XmitEnableShiftDm)) | (((1<<lanes)-1)<<XmitEnableShiftDm);
 	wrDpMain(DpPhyifCtrlRegDm, v);
 	delay(2);
 
@@ -1376,11 +1450,15 @@ static void
 dpuk3dp(void)
 {
 	ulong v;
+	vlong tu, hbnum;
+	int hblank, tuint, tufrac, inithresh;
 
-	dpDpMain = vmap(DpPhysRegDm, DpSizeRegDm);
 	if(dpDpMain == nil){
-		print("dpuk3dp: vmap %#llux failed\n", DpPhysRegDm);
-		return;
+		dpDpMain = vmap(DpPhysRegDm, DpSizeRegDm);
+		if(dpDpMain == nil){
+			print("dpuk3dp: vmap %#llux failed\n", DpPhysRegDm);
+			return;
+		}
 	}
 
 	{
@@ -1446,21 +1524,28 @@ dpuk3dp(void)
 	wrDpMain(DpPolarity, (rdDpMain(DpPolarity) & ~(VsyncPolarity|HsyncPolarity))
 		| VsyncPolarity | HsyncPolarity);
 
-	wrDpMain(DpVactiveVblank, (ModeVactive<<16) | (ModeVtotal-ModeVactive));
-	wrDpMain(DpHblankHactive, ((ModeHtotal-ModeHactive)<<16) | ModeHactive);
-	wrDpMain(DpFrontHsync, (ModeHfp<<16) | ModeHsync);
-	wrDpMain(DpFrontVsync, (ModeVfp<<16) | ModeVsync);
-	wrDpMain(DpStartxy, ((ModeHsync+ModeHbp)<<16) | (ModeVsync+ModeVbp));
+	wrDpMain(DpVactiveVblank, (dpumode.h<<16) | (dpumode.vfp+dpumode.vs+dpumode.vbp));
+	hblank = dpumode.hfp + dpumode.hs + dpumode.hbp;
+	wrDpMain(DpHblankHactive, (hblank<<16) | dpumode.w);
+	wrDpMain(DpFrontHsync, (dpumode.hfp<<16) | dpumode.hs);
+	wrDpMain(DpFrontVsync, (dpumode.vfp<<16) | dpumode.vs);
+	wrDpMain(DpStartxy, ((dpumode.hs+dpumode.hbp)<<16) | (dpumode.vs+dpumode.vbp));
 
 	wrDpMain(DpMisc0, Misc0Rgb8bit);
 	wrDpMain(DpNvidMisc1, 0);	/* NVID=0, MISC1=0: confirmed constant in vendor driver */
 
-	/* TU configuration -- see enum comment above for the formula and
-	 * computed values. */
+	/* TU configuration -- see the formula in the enum comment above;
+	 * both values scale with the link rate, so use the one dpuk3setlink()
+	 * chose.  Truncate, as the vendor does. */
+	tu = (vlong)dpumode.clock*24*800 / ((vlong)lanes*linkrate);
+	tuint = tu/10;
+	tufrac = tu%10;
+	inithresh = tuint < 6 ? 32 : (hblank < 80 ? 12 : 16);
+	hbnum = (vlong)hblank*linkrate / (40*dpumode.clock);
 	wrDpMain(DpTuReg, (rdDpMain(DpTuReg) & ~((0x7Ful<<TuIntShift)|(0xFul<<TuFracShift)|(0x1FFul<<InitThreshShift)))
-		| (TuInt<<TuIntShift) | (TuFrac<<TuFracShift) | (InitThresh<<InitThreshShift));
+		| (tuint<<TuIntShift) | (tufrac<<TuFracShift) | (inithresh<<InitThreshShift));
 	wrDpMain(DpHblankInterval, (rdDpMain(DpHblankInterval) & ~(0xFFFFul<<HblankIntervalShift))
-		| (HblankLinkCyc<<HblankIntervalShift));
+		| ((ulong)hbnum<<HblankIntervalShift));
 
 	/* three more registers Linux writes here -- see enum comment
 	 * above. REG_VID_CLK_SEL is a separate pixel-clock-source
@@ -1535,9 +1620,11 @@ mappedAux(void)
 }
 
 /*
- * Shared transfer core. cmd is AuxCmdWrite or AuxCmdRead. buf/len is
- * the payload to send (write) or the buffer to fill (read); len must
- * be 1..AuxMaxLen. addr is the 20-bit DPCD address.
+ * Shared transfer core. cmd is a VESA DP AUX request type: native
+ * write/read or I2C-over-AUX write/read. buf/len is the payload to
+ * send (write) or the buffer to fill (read); len must be 1..AuxMaxLen.
+ * addr is the 20-bit DPCD address, or the I2C device address for
+ * I2C-over-AUX.
  *
  * Returns 0 on ACK, -1 on NACK/DEFER/error/timeout -- the caller
  * decides whether/how to retry.
@@ -1546,14 +1633,17 @@ static int
 auxxfer(int cmd, ulong addr, uchar *buf, int len)
 {
 	ulong data[4], v;
-	int i, tries;
+	int i, tries, iswr, isrd;
 
 	if(len < 1 || len > AuxMaxLen)
 		return -1;
 	if(!mappedAux())
 		return -1;
 
-	if(cmd == AuxCmdWrite){
+	iswr = cmd == AuxCmdWrite || cmd == AuxCmdI2cWrite;
+	isrd = cmd == AuxCmdRead || cmd == AuxCmdI2cRead;
+
+	if(iswr){
 		memset(data, 0, sizeof data);
 		for(i = 0; i < len; i++)
 			data[i/4] |= (ulong)buf[i] << ((i%4)*8);
@@ -1599,7 +1689,7 @@ auxxfer(int cmd, ulong addr, uchar *buf, int len)
 		return -1;
 	}
 
-	if(cmd == AuxCmdRead){
+	if(isrd){
 		data[0] = rdAux(DpAuxData1);
 		data[1] = rdAux(DpAuxData2);
 		data[2] = rdAux(DpAuxData3);
@@ -1623,6 +1713,163 @@ dpuk3auxwrite(ulong dpcdaddr, uchar *buf, int len)
 }
 
 /*
+ * EDID over I2C-over-AUX: write the register offset as an I2C write,
+ * then read the data back in 16-byte chunks from address 0x50.  Like
+ * the vendor's EDID path, each chunk is two separate transfers rather
+ * than one combined transfer with the middle-of-transaction bit.
+ *
+ * The AUX address field takes the 7-bit I2C address directly; this
+ * hardware does not want the 8-bit form, matching the vendor's own
+ * EDID path (soc_dp_conn_get_edid_block passes DDC_ADDR = 0x50).
+ */
+static int
+dpuk3i2cread(uchar dev, uchar off, uchar *buf, int len)
+{
+	int i;
+
+	for(i = 0; i < 3; i++){
+		if(auxxfer(AuxCmdI2cWrite, dev, &off, 1) == 0
+		&& auxxfer(AuxCmdI2cRead, dev, buf, len) == 0)
+			return 0;
+		delay(10);
+	}
+	return -1;
+}
+
+static int
+dpuk3edidread(uchar *edid, int n)
+{
+	int off, chunk, tries;
+
+	if(n > 256)
+		n = 256;
+	for(tries = 0; tries < 3; tries++){
+		for(off = 0; off < n; off += chunk){
+			chunk = n - off;
+			if(chunk > 16)
+				chunk = 16;
+			if(dpuk3i2cread(0x50, off, edid + off, chunk) < 0)
+				break;
+		}
+		if(off == n && edid[0] == 0 && edid[1] == 0xFF && edid[7] == 0)
+			return n;
+		delay(50);
+	}
+	return -1;
+}
+
+/*
+ * A timing is usable if we have a PLL/link configuration for its pixel
+ * clock and the framebuffer reservation can hold it.  dpuk3setlink()
+ * then programs that configuration.
+ */
+static int
+modefits(Mode *m)
+{
+	return clockfits(m->clock) && (uvlong)m->w*m->h*4 <= FbReserve;
+}
+
+static void
+dpuk3choosemode(void)
+{
+	int i, n;
+
+	if((k3edidn = dpuk3edidread(k3edid, sizeof k3edid)) < 0){
+		k3edidn = 0;
+		print("dpuk3edid: no EDID; using %dx%d@%d\n",
+			dpumode.w, dpumode.h, dpumode.clock);
+		return;
+	}
+	n = edidmodes(k3edid, k3modes, nelem(k3modes));
+	n += edidcea(k3edid, sizeof k3edid, k3modes+n, nelem(k3modes)-n);
+	k3nmodes = n;
+	print("dpuk3edid: %d timing(s):", n);
+	for(i = 0; i < n; i++)
+		print(" %dx%d@%d", k3modes[i].w, k3modes[i].h, k3modes[i].clock);
+	print("\n");
+	for(i = 0; i < n; i++)
+		if(modefits(&k3modes[i])){
+			dpumode = k3modes[i];
+			print("dpuk3edid: selected %dx%d@%d\n",
+				dpumode.w, dpumode.h, dpumode.clock);
+			return;
+		}
+	print("dpuk3edid: no usable timing; using %dx%d@%d\n",
+		dpumode.w, dpumode.h, dpumode.clock);
+}
+
+static int
+k3edidread(uchar *buf, int n)
+{
+	if(k3edidn <= 0)
+		return -1;
+	if(n > k3edidn)
+		n = k3edidn;
+	memmove(buf, k3edid, n);
+	return n;
+}
+
+static int
+k3modesread(Mode *m, int max)
+{
+	int i, n;
+
+	n = 0;
+	for(i = 0; i < k3nmodes && n < max; i++)
+		if(modefits(&k3modes[i]))
+			m[n++] = k3modes[i];
+	return n;
+}
+
+static Mode*
+k3curmode(void)
+{
+	return &dpumode;
+}
+
+/*
+ * #v's mode change: program the DPU and DP1 in place.  The console is
+ * resized first so the flush after the new timing uses the new stride.
+ */
+static char*
+k3setmode(Mode *m)
+{
+	char *err;
+	uvlong fb;
+
+	if(!modefits(m))
+		return "mode not supported";
+	qlock(&linklock);
+	err = screenresize(m->w, m->h, m->w*4);
+	if(err == nil){
+		dpuk3setlink(m->clock);
+		dpumode = *m;
+		fb = dpuk3fbaddr(m->w, m->h, m->w*4);
+		dpuk3mode(fb, m->w*4);
+		dpuk3dp();
+	}
+	qunlock(&linklock);
+	return err;
+}
+
+static Screenops k3ops = {
+	"spacemit-dpu",
+	k3edidread,
+	k3modesread,
+	k3curmode,
+	k3setmode,
+	nil,
+	nil,
+	nil,
+};
+
+static void
+k3screenops(void)
+{
+	screenops = &k3ops;
+}
+
+/*
  * ============================================================
  * Section: DP1 real DisplayPort link training, clock recovery + channel eq (originally dpuk3linktrain.c)
  * ============================================================
@@ -1630,8 +1877,8 @@ dpuk3auxwrite(ulong dpcdaddr, uchar *buf, int len)
 
 /*
  * Spacemit K3 DP1 controller: real DisplayPort link training (clock
- * recovery + channel equalization), for DP1 only (2 lanes, HBR
- * 2.7Gbps, matching this codebase's other fixed assumptions).
+ * recovery + channel equalization), for DP1 only (2 lanes; the link
+ * rate is chosen by dpuk3setlink() for the selected timing).
  *
  * DECISION: follow Linux's protocol-only approach, not U-Boot's.
  * Linux's soc_dp_link_train_clock_recovery()/_channel_eq()
@@ -1729,6 +1976,27 @@ traindelay(uchar rdinterval, int defaultus)
 }
 
 /*
+ * A lane's status nibble: lanes are packed two per DPCD byte, lane 0
+ * in the low nibble.
+ */
+static uchar
+lanestatus(uchar *status, int lane)
+{
+	return (status[lane/2] >> ((lane%2)*4)) & 0xF;
+}
+
+static int
+alllanes(uchar *status, int bits)
+{
+	int lane;
+
+	for(lane = 0; lane < lanes; lane++)
+		if((lanestatus(status, lane) & bits) != bits)
+			return 0;
+	return 1;
+}
+
+/*
  * Full clock-recovery training loop. dpcd is the 16-byte receiver
  * capability block already read by the caller (for
  * TRAINING_AUX_RD_INTERVAL). Returns 0 on success, -1 on failure.
@@ -1736,12 +2004,12 @@ traindelay(uchar rdinterval, int defaultus)
 static int
 clockrecovery(uchar *dpcd)
 {
-	uchar trainset[2] = {0, 0};
-	uchar status[2];
+	uchar trainset[4] = {0, 0, 0, 0};
+	uchar status[2], adj[2];
 	uchar v, p;
 	int lane, retries;
 
-	if(dpuk3auxwrite(DpcdTrainingLane0Set, trainset, Lanes) < 0)
+	if(dpuk3auxwrite(DpcdTrainingLane0Set, trainset, lanes) < 0)
 		return -1;
 
 	settrainingpattern(Tp1);
@@ -1749,23 +2017,20 @@ clockrecovery(uchar *dpcd)
 	for(retries = 0; retries < MaxTrainRetries; retries++){
 		traindelay(dpcd[DpcdTrainingAuxRdInterval], 100);
 
-		if(dpuk3auxread(DpcdLane01Status, status, 1) < 0){
+		if(dpuk3auxread(DpcdLane01Status, status, (lanes+1)/2) < 0){
 			settrainingpattern(TpDisable);
 			return -1;
 		}
-
-		/* CR_DONE for both lanes, packed 2 lanes/byte, 4 bits each */
-		if((status[0] & StatusCrDoneBit) && ((status[0]>>4) & StatusCrDoneBit)){
+		if(alllanes(status, StatusCrDoneBit))
 			return 0;
-		}
 
-		if(dpuk3auxread(DpcdAdjustRequestLane01, status, 1) < 0){
+		if(dpuk3auxread(DpcdAdjustRequestLane01, adj, (lanes+1)/2) < 0){
 			settrainingpattern(TpDisable);
 			return -1;
 		}
 
-		for(lane = 0; lane < Lanes; lane++){
-			uchar nibble = (lane==0) ? status[0]&0xF : (status[0]>>4)&0xF;
+		for(lane = 0; lane < lanes; lane++){
+			uchar nibble = lanestatus(adj, lane);
 
 			v = nibble & 0x3;
 			p = (nibble>>2) & 0x3;
@@ -1775,7 +2040,7 @@ clockrecovery(uchar *dpcd)
 			 * sink's own DPCD below. */
 		}
 
-		if(dpuk3auxwrite(DpcdTrainingLane0Set, trainset, Lanes) < 0){
+		if(dpuk3auxwrite(DpcdTrainingLane0Set, trainset, lanes) < 0){
 			settrainingpattern(TpDisable);
 			return -1;
 		}
@@ -1795,8 +2060,8 @@ clockrecovery(uchar *dpcd)
 static int
 channeleq(uchar *dpcd)
 {
-	uchar trainset[2] = {0, 0};
-	uchar status[3];	/* lane01_status, lane23_status(unused), align */
+	uchar trainset[4] = {0, 0, 0, 0};
+	uchar status[3], adj[2];	/* lane status, lane2/3 status, align */
 	uchar v, p;
 	int lane, retries, tp;
 
@@ -1807,7 +2072,7 @@ channeleq(uchar *dpcd)
 	for(retries = 0; retries < MaxTrainRetries; retries++){
 		traindelay(dpcd[DpcdTrainingAuxRdInterval], 400);
 
-		if(dpuk3auxread(DpcdLane01Status, status, 1) < 0){
+		if(dpuk3auxread(DpcdLane01Status, status, (lanes+1)/2) < 0){
 			settrainingpattern(TpDisable);
 			return -1;
 		}
@@ -1816,22 +2081,19 @@ channeleq(uchar *dpcd)
 			return -1;
 		}
 
-		if((status[0] & (StatusCrDoneBit|StatusChannelEqDoneBit|StatusSymbolLockedBit))
-			== (StatusCrDoneBit|StatusChannelEqDoneBit|StatusSymbolLockedBit)
-		   && ((status[0]>>4) & (StatusCrDoneBit|StatusChannelEqDoneBit|StatusSymbolLockedBit))
-			== (StatusCrDoneBit|StatusChannelEqDoneBit|StatusSymbolLockedBit)
-		   && (status[2] & InterlaneAlignDoneBit)){
+		if(alllanes(status, StatusCrDoneBit|StatusChannelEqDoneBit|StatusSymbolLockedBit)
+		&& (status[2] & InterlaneAlignDoneBit)){
 			settrainingpattern(TpDisable);
 			return 0;
 		}
 
-		if(dpuk3auxread(DpcdAdjustRequestLane01, status, 1) < 0){
+		if(dpuk3auxread(DpcdAdjustRequestLane01, adj, (lanes+1)/2) < 0){
 			settrainingpattern(TpDisable);
 			return -1;
 		}
 
-		for(lane = 0; lane < Lanes; lane++){
-			uchar nibble = (lane==0) ? status[0]&0xF : (status[0]>>4)&0xF;
+		for(lane = 0; lane < lanes; lane++){
+			uchar nibble = lanestatus(adj, lane);
 
 			v = nibble & 0x3;
 			p = (nibble>>2) & 0x3;
@@ -1841,7 +2103,7 @@ channeleq(uchar *dpcd)
 			 * sink's own DPCD below. */
 		}
 
-		if(dpuk3auxwrite(DpcdTrainingLane0Set, trainset, Lanes) < 0){
+		if(dpuk3auxwrite(DpcdTrainingLane0Set, trainset, lanes) < 0){
 			settrainingpattern(TpDisable);
 			return -1;
 		}
@@ -1862,7 +2124,7 @@ channeleq(uchar *dpcd)
 static int
 dpuk3linktrain(void)
 {
-	uchar dpcd[16];
+	uchar dpcd[16], linkcfg[2];
 
 	if(!mappedLt())
 		return -1;
@@ -1873,6 +2135,18 @@ dpuk3linktrain(void)
 	}
 	print("dpuk3linktrain: DPCD rev %#ux max_rate %#ux max_lanes %#ux\n",
 		dpcd[0], dpcd[1], dpcd[2]&0x1F);
+
+	/* Tell the sink the rate and lane count we programmed into the PHY.
+	 * dpuk3devinit() never did this, which only worked because the sink
+	 * was already set up by u-boot; the 4K link cannot rely on that. */
+	linkcfg[0] = linkbw;
+	linkcfg[1] = lanes | (dpcd[DpcdMaxLaneCount] & 0x80);
+	if(dpuk3auxwrite(DpcdLinkBwSet, linkcfg, 2) < 0){
+		print("dpuk3linktrain: failed to set link config\n");
+		return -1;
+	}
+	print("dpuk3linktrain: link %#ux, %d lanes%s\n",
+		linkcfg[0], lanes, (linkcfg[1]&0x80) != 0 ? ", enhanced framing" : "");
 
 	if(clockrecovery(dpcd) < 0)
 		return -1;
@@ -1927,21 +2201,23 @@ wrMode(int off, ulong v)
 static void
 dpuk3mode(uvlong addr, ulong stride)
 {
-	saturn = vmap(SaturnPhys, SaturnSize);
 	if(saturn == nil){
-		print("dpuk3mode: vmap %#llux failed\n", SaturnPhys);
-		return;
+		saturn = vmap(SaturnPhys, SaturnSize);
+		if(saturn == nil){
+			print("dpuk3mode: vmap %#llux failed\n", SaturnPhys);
+			return;
+		}
 	}
 
 	/* 1. composer enable, first -- matches u-boot's order */
 	wrMode(Cmp1Base+CmpEnable, 1);
 
 	/* 2. TMG timing */
-	wrMode(Tmg0Base+TmgHfp, ModeHfpMd<<16);
-	wrMode(Tmg0Base+TmgHsBp, ModeHsyncMd | (ModeHbpMd<<16));
-	wrMode(Tmg0Base+TmgVfpVs, ModeVfpMd | (ModeVsyncMd<<16));
-	wrMode(Tmg0Base+TmgVbpHact, ModeVbpMd | (ModeHactiveMd<<16));
-	wrMode(Tmg0Base+TmgVact, ModeVactiveMd);
+	wrMode(Tmg0Base+TmgHfp, dpumode.hfp<<16);
+	wrMode(Tmg0Base+TmgHsBp, dpumode.hs | (dpumode.hbp<<16));
+	wrMode(Tmg0Base+TmgVfpVs, dpumode.vfp | (dpumode.vs<<16));
+	wrMode(Tmg0Base+TmgVbpHact, dpumode.vbp | (dpumode.w<<16));
+	wrMode(Tmg0Base+TmgVact, dpumode.h);
 	wrMode(Tmg0Base+TmgCtrl, TmgCtrlVal);
 	wrMode(Tmg0Base+TmgUser, OutfmtRgb888<<12);
 	wrMode(Tmg0Base+TmgVsAlignHs, 1);
@@ -1954,20 +2230,20 @@ dpuk3mode(uvlong addr, ulong stride)
 	wrMode(Rdma0Base+Rdma0Addr0Lo, (ulong)addr);
 	wrMode(Rdma0Base+Rdma0Addr0Hi, (addr>>32) & 3);
 	wrMode(Rdma0Base+Rdma0Stride, stride & 0xFFFF);
-	wrMode(Rdma0Base+Rdma0ImgSize, ModeHactiveMd | (ModeVactiveMd<<16));
+	wrMode(Rdma0Base+Rdma0ImgSize, dpumode.w | (dpumode.h<<16));
 	wrMode(Rdma0Base+Rdma0BboxStart, 0);
-	wrMode(Rdma0Base+Rdma0BboxEnd, (ModeHactiveMd-1) | ((ModeVactiveMd-1)<<16));
+	wrMode(Rdma0Base+Rdma0BboxEnd, (dpumode.w-1) | ((dpumode.h-1)<<16));
 	wrMode(Rdma0Base+Rdma0Fmt, FmtXrgb8888);
 	wrMode(Rdma0Base+Rdma0FbcMode, 0);
 	wrMode(Rdma0Base+Rdma0Fbc, 0x100001e0);
 
 	/* 5. composer: output size, per-layer area/enable, post-pipe bypass */
-	wrMode(Cmp1Base+CmpDstSize, ModeHactiveMd | (ModeVactiveMd<<16));
-	wrMode(Cmp1Base+CmpLayer00AreaLr, (ModeHactiveMd-1)<<16);
-	wrMode(Cmp1Base+CmpLayer00AreaTb, (ModeVactiveMd-1)<<16);
+	wrMode(Cmp1Base+CmpDstSize, dpumode.w | (dpumode.h<<16));
+	wrMode(Cmp1Base+CmpLayer00AreaLr, (dpumode.w-1)<<16);
+	wrMode(Cmp1Base+CmpLayer00AreaTb, (dpumode.h-1)<<16);
 	wrMode(Cmp1Base+CmpLayer00Ctrl, 0xff03);
 	wrMode(Cmp1Base+PostPipeBypass, 0);
-	wrMode(Cmp1Base+PostPipeSize, ModeHactiveMd | (ModeVactiveMd<<16));
+	wrMode(Cmp1Base+PostPipeSize, dpumode.w | (dpumode.h<<16));
 
 	/* 6. scene control: enable channel/output, then commit, then go --
 	 * last, on purpose, matching u-boot's order */
@@ -1978,13 +2254,14 @@ dpuk3mode(uvlong addr, ulong stride)
 
 	print("dpuk3mode: done, addr %#llux stride %lud mode %dx%d "
 		"(hfp %d hs %d hbp %d vfp %d vs %d vbp %d)\n",
-		addr, stride, ModeHactiveMd, ModeVactiveMd,
-		ModeHfpMd, ModeHsyncMd, ModeHbpMd, ModeVfpMd, ModeVsyncMd, ModeVbpMd);
+		addr, stride, dpumode.w, dpumode.h,
+		dpumode.hfp, dpumode.hs, dpumode.hbp,
+		dpumode.vfp, dpumode.vs, dpumode.vbp);
 }
 
 /*
  * No framebuffer reservation code here -- dpuk3fbaddr()/dpuk3fbkaddr()
  * are board-agnostic and shared with, and defined once in,
- * screenpicoitx.c (see fns.h). FbReserve above just documents the
- * size this file's mode constants expect from that shared reservation.
+ * screenpicoitx.c (see k3fns.h). FbReserve there is what modefits()
+ * checks the selected mode against.
  */

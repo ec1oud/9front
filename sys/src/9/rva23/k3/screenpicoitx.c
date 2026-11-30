@@ -742,13 +742,6 @@ enum {
 	ModeStrideMd	= ModeHactiveMd*ModeBppMd,
 };
 
-/* Framebuffer physical memory reservation (dpuk3fbaddr) -- reservation size constant */
-enum {
-	/* 1920x1080 XRGB8888 needs ~7.91MiB (1920*1080*4 = 8294400 bytes);
-	 * round up to a clean, page-aligned reservation */
-	FbReserve	= 8*1024*1024,
-};
-
 /* the whole DP1 pipeline, from the Pico-ITX module's init */
 void
 dpuk3(void)
@@ -789,7 +782,7 @@ dpuk3(void)
 	 * k3-9front-display-investigation.md for the full history. */
 
 	dpuk3devinit();
-	fbaddr = dpuk3fbaddr();
+	fbaddr = dpuk3fbaddr(ModeHactiveMd, ModeVactiveMd, ModeStrideMd);
 	dpuk3mode(fbaddr, ModeStrideMd);
 	dpuk3dp();
 }
@@ -2273,12 +2266,13 @@ static uvlong fbaddr;
 static void *fbkaddr;
 
 /*
- * Reserve the framebuffer's backing memory. Call once, early (from
- * archinit(), alongside dpuk3init()). Safe to call more than once --
- * later calls just return the address from the first.
+ * Reserve the framebuffer's backing memory for a w by h mode at the
+ * given stride. Call once, early (from archinit(), alongside
+ * dpuk3init()). Safe to call more than once -- later calls just
+ * return the address from the first.
  */
 uvlong
-dpuk3fbaddr(void)
+dpuk3fbaddr(int w, int h, int stride)
 {
 	void *v;
 
@@ -2301,7 +2295,7 @@ dpuk3fbaddr(void)
 
 	fbkaddr = v;
 	fbaddr = PADDR(v);
-	screenfb(fbaddr, fbkaddr, 1920, 1080, 1920*4);
+	screenfb(fbaddr, fbkaddr, w, h, stride);
 	print("dpuk3fb: reserved %d bytes, kaddr %#p paddr %#llux\n",
 		FbReserve, v, fbaddr);
 	return fbaddr;
