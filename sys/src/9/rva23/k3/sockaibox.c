@@ -1,6 +1,8 @@
 /*
  * Firefly AIBOX-K3: a K3 CoM260 on Firefly's carrier, which keeps the
- * CoM260 compatible and is told apart by the root model
+ * CoM260 compatible and is told apart by the root model.  The carrier's
+ * DP1 lanes go to a fixed DisplayPort connector, so the display
+ * bring-up is the CoM260 one, without the Pico-ITX Type-C step.
  */
 #include "u.h"
 #include "../port/lib.h"
@@ -33,6 +35,7 @@ aiboxinit(void)
 	k3init();
 	gpionames(aiboxpins, nelem(aiboxpins));
 	i2ck3faninit();
+	dpuk3com260();
 }
 
 /* the PMIC takes a few seconds to cut power */
