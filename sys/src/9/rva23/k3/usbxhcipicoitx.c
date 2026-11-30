@@ -73,18 +73,50 @@ enum {
     IrqUsb2     = 105,            /* usb2_host interrupt, per the DT */
 };
 
-/* usb2phyinit - reset/bring-up for the standalone usb2_phy block */
+/* usb2phyinit - bring up the usb2_phy block at 0xC0A20000 */
 static void
-usb2phyinit(u32int *phymmio)
+usb2phyinit(u32int *phy)
 {
     enum {
-        Phyctrl0    = 0x0/4,
-        Physoftrst  = 1<<0,
+        RstModeCtrl = 0x04/4,
+            PllRdy      = 1<<0,
+            ClkCdrEn    = 1<<1,
+            ClkPllEn    = 1<<2,
+            ClkMacEn    = 1<<3,
+            MacRstn     = 1<<5,
+            CdrRstn     = 1<<6,
+            PllRstn     = 1<<7,
+            HsLineTxMode= 1<<13,
+            FsLineTxMode= 1<<14,
+        TxHostCtrl  = 0x10/4,
+            HstDiscAutoClr = 1<<2,
+        HstxpHwCtrl = 0x34/4,
+            HstxpRstn   = 1<<2,
+            ClkHstxpEn  = 1<<3,
+            HstxpMode   = 1<<4,
+        PllDivCfg   = 0x98/4,
+            /* fdiv_reg=0x1ec4, 24MHz reference in [14:13], and
+             * DIV_LOCAL_EN set; without bit15 the VCO never locks. */
+            PllDiv24m   = 0x1ec4 | 0x01<<13 | 1<<15,
     };
+    int i;
 
-    phymmio[Phyctrl0] |= Physoftrst;
-    microdelay(10);
-    phymmio[Phyctrl0] &= ~Physoftrst;
+    microdelay(200);
+    phy[PllDivCfg] = PllDiv24m;
+    for(i = 0; i < 5000; i++){
+        if(phy[RstModeCtrl] & PllRdy)
+            break;
+        microdelay(10);
+    }
+    if((phy[RstModeCtrl] & PllRdy) == 0)
+        print("usbxhcipicoitx: usb2-phy PLL not ready (rstmode=%ux)\n",
+            phy[RstModeCtrl]);
+
+    phy[RstModeCtrl] = FsLineTxMode | HsLineTxMode |
+        ClkPllEn | ClkCdrEn | ClkMacEn |
+        PllRstn | CdrRstn | MacRstn;
+    phy[HstxpHwCtrl] = HstxpRstn | ClkHstxpEn | HstxpMode;
+    phy[TxHostCtrl] |= HstDiscAutoClr;
 }
 
 static void
@@ -144,7 +176,7 @@ reset(Hci *hp)
         return -1;
 
     /* the K3's usb2_host DWC3, when the board enables it */
-    n = dtbfind("spacemit,k3", Xhcibase);
+    n = dtbfindbase(Xhcibase, "usb2-phy");
     if(n == nil || !n->ok)
         return -1;
     print("usbxhcipicoitx: reset called\n");

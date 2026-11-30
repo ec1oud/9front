@@ -51,11 +51,12 @@ enum {
     Apmubase    = 0xD4282800,
     Apmulen     = 0x400,
 
-    /* usb3_portb's dedicated DWC3 clk/reset register within APMU.
-     * Each DWC3 instance has its own 32-bit register: 0x7C (usb2),
-     * 0x3C4/0x3C8/0x3CC/0x3D0 (USB3 porta/b/c/d). */
-    Usb3bclkres  = 0x3c8/4,
-    Usb3bmask    = 0xF,        /* bits [3:0]: clk-enable + 3 resets */
+    /* APMU_USB_CLK_RES_CTRL: one register for every USB port, four
+     * bits each.  The K3 CCU gates usb3_portb_bus_clk on bit 8, so
+     * [11:8] is PORTB's bus clock plus its three resets. */
+    Usbclkres    = 0x5c/4,
+    Usb3bmask    = 0xF<<8,
+    Usb2clkmask  = 1<<1,       /* usb2_bus_clk, used by port B's u2phy */
 
     /* PMUA_PCIE_SUBSYS_MGMT, within APMU: PCIe/USB3 combo lane mux */
     Pciesubsysmgmt   = 0x1d8/4,
@@ -413,8 +414,8 @@ reset(Hci *hp)
      * usb3_portb, when the board wires it to the combo PHY as USB3;
      * otherwise the lane may be PCIe's, and step 1 would take it.
      */
-    n = dtbfind("spacemit,k3", Xhcibase);
-    if(n == nil || !n->ok || !dtblisthas(n->phynames, n->phynameslen, "usb3-phy"))
+    n = dtbfindbase(Xhcibase, "usb3-phy");
+    if(n == nil || !n->ok)
         return -1;
     print("usbxhcicom260: reset called\n");
 
@@ -426,7 +427,7 @@ reset(Hci *hp)
         return -1;
     }
     usb3bcomboselectusb(apmureg);
-    apmureg[Usb3bclkres] |= Usb3bmask;
+    apmureg[Usbclkres] |= Usb3bmask | Usb2clkmask;
     vunmap(apmureg, Apmulen);
 
     /* 2. Set up the Xhci structure and the DWC3 core */

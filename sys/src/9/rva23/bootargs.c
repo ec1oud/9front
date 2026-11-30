@@ -515,6 +515,24 @@ dtbfind(char *compat, uvlong base)
 	return nil;
 }
 
+/*
+ * A node with registers at base and a phy-names entry starting with
+ * phy.  The vendor device trees name the same DWC3 wrapper
+ * spacemit,k1-x-dwc3 in one place and spacemit,k3-dwc3 in another, so
+ * the USB drivers identify the controller by address and PHY instead.
+ */
+Dtbnode*
+dtbfindbase(uvlong base, char *phy)
+{
+	Dtbnode *n;
+
+	for(n = dtbnodes; n < dtbnodes+ndtbnodes; n++)
+		if(n->base == base
+		&& dtblisthas(n->phynames, n->phynameslen, phy))
+			return n;
+	return nil;
+}
+
 static void
 dtbstrs(char *d, int dlen, int *np, void *val, int len)
 {

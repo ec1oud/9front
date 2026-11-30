@@ -338,10 +338,18 @@ reset(Hci *hp)
 		return -1;
 
 	/*
-	 * Only for an enabled K1 DWC3: the K3 has one at the same
-	 * address, and the PMU and PHY setup below is the K1's.
-	 * Mainline names the controller node spacemit,k1-dwc3; the
-	 * vendor tree puts spacemit,k1-x-dwc3 on a wrapper node.
+	 * The K3 has a DWC3 at the same address but with a
+	 * spacemit,k1-prefixed compatible, so dtbfind() alone cannot tell
+	 * them apart; the PMU and PHY setup below is the K1's and wedges
+	 * the K3 controller.  Gate on the SoC first.
+	 */
+	if(!dtbsocmatch("spacemit,k1"))
+		return -1;
+
+	/*
+	 * Only for an enabled K1 DWC3.  Mainline names the controller
+	 * node spacemit,k1-dwc3; the vendor tree puts
+	 * spacemit,k1-x-dwc3 on a wrapper node.
 	 */
 	n = dtbfind("spacemit,k1", XhciPhys);
 	if(n == nil)
