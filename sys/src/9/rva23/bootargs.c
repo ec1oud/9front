@@ -1199,6 +1199,8 @@ parsedevtree(uchar *base)
 	t->stab = (char*)base + beget4(base+12);
 	if(t->stab >= (char*)t->end)
 		return -1;
+	/* the live blob, which #P/dtb reads after boot */
+	memmapadd((uvlong)base, total, MemReserved);
 	dtbmemrsv(base + beget4(base+16), t->end);
 	devtreenode(t, base + beget4(base+8), t->path);
 	finishdtbintc();
