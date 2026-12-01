@@ -45,7 +45,13 @@ fn configlocal{
 }
 
 fn bootfs{
-	{$1 -s -f $*(2-) <[0=1] &} | echo 0 >/srv/boot
+	# gefsflags, such as -m4G, comes from plan9.ini or the kernel command line
+	switch($1){
+	case gefs
+		{$1 -s $gefsflags -f $*(2-) <[0=1] &} | echo 0 >/srv/boot
+	case *
+		{$1 -s -f $*(2-) <[0=1] &} | echo 0 >/srv/boot
+	}
 }
 
 fn connectlocal{
