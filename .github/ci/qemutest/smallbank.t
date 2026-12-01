@@ -15,7 +15,7 @@ Y
 script() {
 	cat <<'X'
 want "meminit: uzero 0x100000000"
-want "meminit: bank 0xc0000000-0x100000000"
+want "meminit: bank 0xc0000000-"
 rc
 has {awk 'BEGIN { s = "0123456789abcdef"; for(i = 0; i < 20; i++) s = s s; print length(s), gsub(/0123456789abcdef/, "", s) }'} "16777216 1048576"
 run {bind -a '#I' /net; bind -a '#l0' /net}

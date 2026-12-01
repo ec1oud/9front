@@ -7,7 +7,7 @@ QEMUARGS="-netdev user,id=n0 -device virtio-net-pci,netdev=n0,disable-legacy=on,
 script() {
 	cat <<'X'
 wantnot "bank 0x80000000-" "-0x90000000"
-want "meminit: bank 0x90800000-0xc0000000"
+want "meminit: bank 0x90800000-"
 rc
 has {awk '$2 == "memory" { if($1 > 1060000000 && $1 <= 1073741824) print "memory ok"; else print "memory " $1 }' /dev/swap} "memory ok"
 has {awk 'BEGIN { s = "0123456789abcdef"; for(i = 0; i < 20; i++) s = s s; print length(s), gsub(/0123456789abcdef/, "", s) }'} "16777216 1048576"

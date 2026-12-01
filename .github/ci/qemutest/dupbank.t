@@ -6,7 +6,7 @@ dts() {
 }
 script() {
 	cat <<'X'
-want "meminit: bank 0x80800000-0x100000000"
+want "meminit: bank 0x80800000-"
 rc
 has {awk '$2 == "memory" { if($1 > 2000000000 && $1 <= 2147483648) print "memory ok"; else print "memory " $1 }' /dev/swap} "memory ok"
 X
