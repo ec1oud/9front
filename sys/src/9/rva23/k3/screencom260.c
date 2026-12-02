@@ -80,6 +80,8 @@ static int	corevcodiv8 = 1;	/* COREPLL VCOCLK_DIV8_EN */
 static int	corepostdiven = 1;	/* COREPLL POSTDIVEN */
 static int	coreclk16m = 21;	/* COREPLL CLKDIV_16M */
 static QLock	linklock;		/* serialize mode changes and link retrains */
+static int	dpuk3retries;		/* consecutive link retrains */
+static int	dpuk3quiet;		/* suppress per-retry chatter */
 
 static int
 clockfits(int clock)
@@ -745,19 +747,34 @@ enum {
  * The DP sink can drop HPD and lose link alignment after the initial
  * training (the AIBOX's DP-to-HDMI bridge does this when the HDMI side
  * renegotiates).  Nothing in the controller retrains on its own, so poll
- * the link status and run the setup again when it is gone.
+ * the link status and run the setup again when it is gone.  Give up
+ * after a few attempts: with no sink attached, retraining forever does
+ * nothing but flood the console.
  */
 static void
 dpuk3monitor(void*)
 {
 	uchar dpcd[6];
 
+	dpuk3retries = 0;
+	dpuk3quiet = 1;		/* the initial dpuk3dp() has already reported */
 	for(;;){
 		delay(1000);
 		qlock(&linklock);
 		if(dpuk3auxread(0x200, dpcd, sizeof dpcd) < 0 || dpcd[2] == 0){
-			print("dpuk3: link lost, retraining\n");
-			dpuk3dp();
+			if(dpuk3retries == 0)
+				print("dpuk3: link lost, retraining\n");
+			if(dpuk3retries < MaxTrainRetries){
+				dpuk3dp();
+				dpuk3retries++;
+			}else{
+				print("dpuk3: link down, giving up\n");
+				qunlock(&linklock);
+				return;
+			}
+		}else if(dpuk3retries != 0){
+			print("dpuk3: link restored\n");
+			dpuk3retries = 0;
 		}
 		qunlock(&linklock);
 	}
@@ -1053,9 +1070,10 @@ dpuk3edppxclkmux(int dpu1)
 		v |= Edp0PxclkMuxBit;	/* bit2, eDP0/dpu_id==0 */
 	wrclk(ApmuLcdEdpCtrl, v);
 
-	print("dpuk3edppxclkmux: dpu_id=%d EdpCtrl before %#lux after %#lux "
-		"(bit %s)\n", dpu1, before, rdclk(ApmuLcdEdpCtrl),
-		before==rdclk(ApmuLcdEdpCtrl) ? "already set, no change" : "newly set");
+	if(!dpuk3quiet)
+		print("dpuk3edppxclkmux: dpu_id=%d EdpCtrl before %#lux after %#lux "
+			"(bit %s)\n", dpu1, before, rdclk(ApmuLcdEdpCtrl),
+			before==rdclk(ApmuLcdEdpCtrl) ? "already set, no change" : "newly set");
 }
 
 /*
@@ -1442,8 +1460,9 @@ dpuk3phycycle(void)
 			break;
 		microdelay(100);
 	}
-	print("dpuk3dp: phy_cycle PLL re-lock: pixel=%d core=%d (%d tries left)\n",
-		(rdDpMain(PrePll0RegDm)&PixelPllLockDm)!=0, (rdDpMain(CorePll0RegDm)&CorePllLockDm)!=0, tries);
+	if(!dpuk3quiet)
+		print("dpuk3dp: phy_cycle PLL re-lock: pixel=%d core=%d (%d tries left)\n",
+			(rdDpMain(PrePll0RegDm)&PixelPllLockDm)!=0, (rdDpMain(CorePll0RegDm)&CorePllLockDm)!=0, tries);
 }
 
 static void
@@ -1499,21 +1518,19 @@ dpuk3dp(void)
 
 	/* second phy power-off/reconfigure/power-on cycle, matching
 	 * soc_dp_encoder_enable() -- see dpuk3phycycle()'s comment.
-	 * Called here, immediately before MSA/video-enable, matching
-	 * where Linux calls it (right after its own link-training
-	 * attempt, which we skip since this cycle itself needs no AUX). */
+	 * Called here, immediately before MSA/video-enable, after the
+	 * link-training attempt, which itself needs no AUX. */
 	dpuk3phycycle();
 
-	/* real link training, using dpuk3aux.c's AUX channel. Matches
-	 * where Linux calls soc_dp_link_train() -- right after the phy
-	 * cycle, before MSA. Like Linux, proceeds to MSA regardless of
-	 * training's own success/failure: even a failed negotiation may
+	/* real link training, using dpuk3aux.c's AUX channel, right
+	 * after the phy cycle and before MSA.  Proceed to MSA regardless
+	 * of training's own success/failure: even a failed negotiation may
 	 * leave the transmitter's analog registers in a better state
 	 * (from responding to real ADJUST_REQUEST values) than the fixed
 	 * defaults alone. */
-	if(dpuk3linktrain() < 0)
-		print("dpuk3dp: link training did not complete successfully, "
-			"proceeding to MSA anyway (matches Linux's own behaviour)\n");
+	if(dpuk3linktrain() < 0 && !dpuk3quiet)
+		print("dpuk3dp: link training did not complete, "
+			"proceeding to MSA anyway\n");
 
 	/* VIDEO_MAPPING written here, as its own first write, matching
 	 * soc_dp_hw_set_msa_and_enable_video()'s order (not combined with
@@ -1559,7 +1576,8 @@ dpuk3dp(void)
 	v |= VideoStreamEnDm;
 	wrDpMain(DpVideoCtrlRegDm, v);
 
-	print("dpuk3dp: done, video stream enable set (DpVideoCtrlRegDm %#lux)\n", rdDpMain(DpVideoCtrlRegDm));
+	if(!dpuk3quiet)
+		print("dpuk3dp: done, video stream enable set (DpVideoCtrlRegDm %#lux)\n", rdDpMain(DpVideoCtrlRegDm));
 }
 
 /*
@@ -1672,7 +1690,8 @@ auxxfer(int cmd, ulong addr, uchar *buf, int len)
 		microdelay(100);	/* matches vendor driver's usleep_range(100,110) */
 	}
 	if(tries == 0){
-		print("dpuk3aux: timeout cmd %d addr %#lux len %d\n", cmd, addr, len);
+		if(!dpuk3quiet)
+			print("dpuk3aux: timeout cmd %d addr %#lux len %d\n", cmd, addr, len);
 		return -1;
 	}
 
@@ -1683,9 +1702,10 @@ auxxfer(int cmd, ulong addr, uchar *buf, int len)
 	case AuxAck:
 		break;
 	default:
-		print("dpuk3aux: reply status %#lux (errcode %#lux) cmd %d addr %#lux len %d\n",
-			(v & AuxReplyStatusMask) >> AuxReplyStatusShift,
-			(v & AuxErrCodeMask) >> AuxErrCodeShift, cmd, addr, len);
+		if(!dpuk3quiet)
+			print("dpuk3aux: reply status %#lux (errcode %#lux) cmd %d addr %#lux len %d\n",
+				(v & AuxReplyStatusMask) >> AuxReplyStatusShift,
+				(v & AuxErrCodeMask) >> AuxErrCodeShift, cmd, addr, len);
 		return -1;
 	}
 
@@ -2046,7 +2066,8 @@ clockrecovery(uchar *dpcd)
 		}
 	}
 
-	print("dpuk3linktrain: clock recovery failed after %d retries\n", MaxTrainRetries);
+	if(!dpuk3quiet)
+		print("dpuk3linktrain: clock recovery failed after %d retries\n", MaxTrainRetries);
 	settrainingpattern(TpDisable);
 	return -1;
 }
@@ -2066,7 +2087,8 @@ channeleq(uchar *dpcd)
 	int lane, retries, tp;
 
 	tp = (dpcd[DpcdMaxLaneCount] & Tps3SupportedBit) ? Tp3 : Tp2;
-	print("dpuk3linktrain: channel eq using %s\n", tp==Tp3 ? "TPS3" : "TPS2");
+	if(!dpuk3quiet)
+		print("dpuk3linktrain: channel eq using %s\n", tp==Tp3 ? "TPS3" : "TPS2");
 	settrainingpattern(tp);
 
 	for(retries = 0; retries < MaxTrainRetries; retries++){
@@ -2109,7 +2131,8 @@ channeleq(uchar *dpcd)
 		}
 	}
 
-	print("dpuk3linktrain: channel eq failed after %d retries\n", MaxTrainRetries);
+	if(!dpuk3quiet)
+		print("dpuk3linktrain: channel eq failed after %d retries\n", MaxTrainRetries);
 	settrainingpattern(TpDisable);
 	return -1;
 }
@@ -2130,11 +2153,13 @@ dpuk3linktrain(void)
 		return -1;
 
 	if(dpuk3auxread(0x0000, dpcd, sizeof dpcd) < 0){
-		print("dpuk3linktrain: failed to read receiver cap block\n");
+		if(!dpuk3quiet)
+			print("dpuk3linktrain: failed to read receiver cap block\n");
 		return -1;
 	}
-	print("dpuk3linktrain: DPCD rev %#ux max_rate %#ux max_lanes %#ux\n",
-		dpcd[0], dpcd[1], dpcd[2]&0x1F);
+	if(!dpuk3quiet)
+		print("dpuk3linktrain: DPCD rev %#ux max_rate %#ux max_lanes %#ux\n",
+			dpcd[0], dpcd[1], dpcd[2]&0x1F);
 
 	/* Tell the sink the rate and lane count we programmed into the PHY.
 	 * dpuk3devinit() never did this, which only worked because the sink
@@ -2142,18 +2167,21 @@ dpuk3linktrain(void)
 	linkcfg[0] = linkbw;
 	linkcfg[1] = lanes | (dpcd[DpcdMaxLaneCount] & 0x80);
 	if(dpuk3auxwrite(DpcdLinkBwSet, linkcfg, 2) < 0){
-		print("dpuk3linktrain: failed to set link config\n");
+		if(!dpuk3quiet)
+			print("dpuk3linktrain: failed to set link config\n");
 		return -1;
 	}
-	print("dpuk3linktrain: link %#ux, %d lanes%s\n",
-		linkcfg[0], lanes, (linkcfg[1]&0x80) != 0 ? ", enhanced framing" : "");
+	if(!dpuk3quiet)
+		print("dpuk3linktrain: link %#ux, %d lanes%s\n",
+			linkcfg[0], lanes, (linkcfg[1]&0x80) != 0 ? ", enhanced framing" : "");
 
 	if(clockrecovery(dpcd) < 0)
 		return -1;
 	if(channeleq(dpcd) < 0)
 		return -1;
 
-	print("dpuk3linktrain: link training successful\n");
+	if(!dpuk3quiet)
+		print("dpuk3linktrain: link training successful\n");
 	return 0;
 }
 
