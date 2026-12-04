@@ -36,6 +36,7 @@ link
 	usbxhcibpif3	usbxhci
 	usbxhcipicoitx	usbxhci
 	usbxhcicom260	usbxhci
+	usbxhciotg	usbxhci
 	sdspacemit	k1reset
 	i2cddc
 	i2ck3
