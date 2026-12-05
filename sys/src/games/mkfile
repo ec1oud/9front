@@ -24,6 +24,7 @@ TARG=4s\
 	vocenc\
 	vocdec\
 	rotzoomer\
+	screenbench\
 
 OFILES=
 HFILES=
