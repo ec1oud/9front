@@ -412,8 +412,8 @@ screeninit(void)
 void
 flushmemscreen(Rectangle r)
 {
-	int n, spitch;
-	uchar *d, *s;
+	int n, spitch, dy;
+	uchar *d, *d0, *s;
 
 	if(gscreen == nil || fbraw == nil)
 		return;
@@ -422,11 +422,14 @@ flushmemscreen(Rectangle r)
 
 	if(tilt){
 		Point size;
+		Rectangle fr;
 		ulong *sp, *dp;
 		int incs, x;
+		uchar *t0;
 
-		size = gscreen->r.max;			/* as drawn on */
-		r = tiltrect(-tilt, size, r);		/* as scanned out */
+		size = gscreen->r.max;
+		r = tiltrect(-tilt, size, r);
+		fr = r;
 		size = tiltsize(-tilt, size);
 		sp = (ulong*)byteaddr(gscreen, tiltpt(tilt, size, r.min));
 		incs = (ulong*)byteaddr(gscreen, tiltpt(tilt, size, Pt(r.min.x+1, r.min.y))) - sp;
@@ -434,26 +437,38 @@ flushmemscreen(Rectangle r)
 			dp = (ulong*)(fbraw + r.min.y*fbstride);
 			for(x = r.min.x; x < r.max.x; x++, sp += incs)
 				dp[x] = *sp;
-			cachedwbse(dp + r.min.x, Dx(r)*sizeof(ulong));
 			if(++r.min.y >= r.max.y)
 				break;
 			sp = (ulong*)byteaddr(gscreen, tiltpt(tilt, size, r.min));
 		}
+		t0 = fbraw + fr.min.y*fbstride + fr.min.x*sizeof(ulong);
+		cachedwbse(t0, (Dy(fr)-1)*fbstride + Dx(fr)*sizeof(ulong));
 		return;
 	}
 
-	/* the display does not snoop the caches: write each line back */
+	/*
+	 * The display does not snoop the caches: copy, then write back.
+	 * Clean the whole rectangle once, not once per scanline; cacheop()
+	 * disables interrupts and fences each time, which is costly at 4K.
+	 */
 	spitch = gscreen->width*sizeof(ulong);
 	n = bytesperline(r, gscreen->depth);
 	s = byteaddr(gscreen, r.min);
 	d = fbraw + (r.min.y - gscreen->r.min.y)*fbstride
 	    + (r.min.x - gscreen->r.min.x)*gscreen->depth/8;
+	dy = Dy(r);
+	if(n == spitch && fbstride == spitch){
+		memmove(d, s, n*dy);
+		cachedwbse(d, n*dy);
+		return;
+	}
+	d0 = d;
 	while(r.min.y++ < r.max.y){
 		memmove(d, s, n);
-		cachedwbse(d, n);
 		d += fbstride;
 		s += spitch;
 	}
+	cachedwbse(d0, (dy-1)*fbstride + n);
 }
 
 Memdata*
