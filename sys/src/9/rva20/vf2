@@ -22,6 +22,7 @@ link
 	loopbackmedium
 	ethermedium
 	etherdwqe
+	sdjh7110
 
 ip
 	tcp

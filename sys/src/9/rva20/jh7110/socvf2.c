@@ -44,6 +44,9 @@ enum {
 	Gmac0Ptp	= 109,
 	Gmac0Gtxc	= 111,
 
+	Sdio1Ahb	= 92,
+	Sdio1Sdcard	= 94,
+
 	/* reset assert/status offsets */
 	Aonrstassert	= 0x38/4,
 	Aonrststatus	= 0x3c/4,
@@ -52,6 +55,7 @@ enum {
 
 	Gmac0Rst	= (1U << 0) | (1U << 1),
 	Gmac1Rst	= (1U << (66 % 32)) | (1U << (67 % 32)),
+	Sdio1Rst	= 1U << (65 % 32),
 };
 
 int vf2gmacrmii;	/* GMAC1 is RMII on the v1.2a board */
@@ -140,6 +144,31 @@ out:
 		vunmap(aon, Crgsize);
 	if(sys != nil)
 		vunmap(sys, Crgsize);
+}
+
+void
+vf2sdclk(void)
+{
+	u32int *crg, v;
+
+	crg = vmap(Syscrg, Crgsize);
+	if(crg == nil){
+		print("vf2sdclk: vmap failed\n");
+		return;
+	}
+
+	crg[Sdio1Ahb] |= Clkena;
+	crg[Sdio1Sdcard] |= Clkena;
+	coherence();
+
+	crg[Sysrstassert] &= ~Sdio1Rst;
+	coherence();
+	waitrst(&crg[Sysrststatus], Sdio1Rst);
+	v = crg[Sysrststatus];
+
+	print("vf2sdclk: sdio1 clk %#ux %#ux rst %#ux/%#ux\n",
+		crg[Sdio1Ahb], crg[Sdio1Sdcard], crg[Sysrstassert], v);
+	vunmap(crg, Crgsize);
 }
 
 Socmod socvf2 = {
