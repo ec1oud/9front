@@ -161,6 +161,17 @@ enum {
 	Rdes3Ctxt		= (1U << 30),
 };
 
+/* MDIO (DWMAC4/5) */
+enum {
+	Mdioaddr	= 0x0200/4,
+	Mdiodata	= 0x0204/4,
+
+	Mdiobusy	= 1U << 0,
+	Mdioread	= 3U << 2,	/* GOC: clause 22 read */
+	Mdiowrite	= 1U << 2,	/* GOC: clause 22 write */
+	Mdiocsr		= 4U << 8,	/* 150-250MHz: MDC = csr/102 */
+};
+
 typedef struct Ctlr Ctlr;
 struct Ctlr {
 	u32int	*regs;
@@ -231,6 +242,84 @@ dwqesetfilter(Ctlr *c, int promisc, int allmulti)
 	wreg(c->regs, GmacPacketFilter, v);
 	c->promisc = promisc;
 	c->allmulti = allmulti;
+}
+
+/*
+ * Read or write a clause 22 PHY register through the DWMAC's MDIO
+ * master.  The address register holds the PHY in [25:21], the register
+ * in [20:16] and the MDC clock range in [11:8]; bit 0 is busy and bit 1
+ * selects a write.
+ */
+static int
+mdio(Ctlr *c, int phy, int reg, int write, u32int *val)
+{
+	u32int a;
+	int i;
+
+	for(i = 0; i < 1000; i++){
+		if((rd32(c->regs, Mdioaddr) & Mdiobusy) == 0)
+			break;
+		microdelay(10);
+	}
+	if(i == 1000)
+		return -1;
+	if(write)
+		wreg(c->regs, Mdiodata, *val & 0xffff);
+	a = (phy & 0x1f) << 21 | (reg & 0x1f) << 16
+		| Mdiocsr | (write ? Mdiowrite : Mdioread) | Mdiobusy;
+	wreg(c->regs, Mdioaddr, a);
+	microdelay(10);
+	for(i = 0; i < 1000; i++){
+		if((rd32(c->regs, Mdioaddr) & Mdiobusy) == 0)
+			break;
+		microdelay(10);
+	}
+	if(i == 1000)
+		return -1;
+	if(!write && val != nil)
+		*val = rd32(c->regs, Mdiodata) & 0xffff;
+	return 0;
+}
+
+/*
+ * Access a Motorcomm extended register: write the register number to
+ * the page-select register (0x1e), then read or write the page-data
+ * register (0x1f).
+ */
+static int
+phyext(Ctlr *c, int phy, int reg, int write, u32int *val)
+{
+	u32int r;
+
+	r = reg;
+	if(mdio(c, phy, 0x1e, 1, &r) < 0)
+		return -1;
+	return mdio(c, phy, 0x1f, write, val);
+}
+
+/*
+ * YT8531 RGMII internal delays.  The DT asks for 1900ps rx and 1350ps
+ * tx; the driver's table has no 1900 step and uses the 1950ps default
+ * for rx, so only tx changes from the 1950ps power-on default.  The
+ * rx delay enable in 0xa001 must stay off when the delay is in 0xa003.
+ */
+static void
+yt8531rgmii(Ctlr *c, int phy)
+{
+	u32int v;
+
+	if(phyext(c, phy, 0xa001, 0, &v) == 0){
+		v &= ~(1U << 8);	/* no separate 1.9ns rxc delay */
+		phyext(c, phy, 0xa001, 1, &v);
+	}
+	if(phyext(c, phy, 0xa003, 0, &v) == 0){
+		v &= ~((0xfU << 10) | 0xfU);
+		v |= 13U << 10;		/* rx 1950ps */
+		v |= 9U;			/* tx 1350ps */
+		phyext(c, phy, 0xa003, 1, &v);
+		if(phyext(c, phy, 0xa003, 0, &v) == 0)
+			print("dwqe: rgmii delays %#04ux (rx 1950ps tx 1350ps)\n", v);
+	}
 }
 
 /* MAC config speed bits: RMII is 100M, RGMII is 1000M */
@@ -778,6 +867,24 @@ etherpnp(Ether *edev)
 		return -1;
 	}
 	ct->irq = irq;
+
+	/*
+	 * Both MACs have a Motorcomm YT8531 at MDIO address 0.  On GMAC0
+	 * (RGMII) give it the board's tx delay; 0x11 reports the link that
+	 * the PHY resolved, which the driver cannot otherwise know.
+	 */
+	{
+		u32int hi, lo, ssr, id;
+
+		if(mdio(ct, 0, 2, 0, &hi) == 0 && mdio(ct, 0, 3, 0, &lo) == 0){
+			id = hi << 16 | lo;
+			print("dwqe: %s phy id %#08ux\n", edev->name, id);
+			if(!ct->rmii && id == 0x4f51e91b)
+				yt8531rgmii(ct, 0);
+		}
+		if(mdio(ct, 0, 0x11, 0, &ssr) == 0)
+			print("dwqe: %s ssr %#04ux\n", edev->name, ssr);
+	}
 
 	edev->ctlr = ct;
 	edev->port = base;
