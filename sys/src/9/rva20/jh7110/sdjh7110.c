@@ -155,7 +155,6 @@ struct Ctlr {
 	int	fifo;		/* FIFO register index */
 	int	fifodepth;
 	int	cardpresent;
-	int	autostop;	/* last data command used auto-stop */
 	int	datapending;	/* data command issued, transfer not finished */
 	int	pendclk;	/* clock change deferred until the transfer ends */
 	ulong	pendspeed;
@@ -343,11 +342,6 @@ sdhcmd(SDio *io, SDiocmd *cmd, u32int arg, u32int *resp)
 	if(c->cardpresent == 0)
 		error(Eio);
 
-	/* the controller performs the stop for multi-block transfers */
-	if(cmd == &STOP_TRANSMISSION && c->autostop)
-		return 0;
-	c->autostop = 0;
-
 	for(n = 0; n < 1000; n++){
 		if((rd32(c, Status) & StatusBusy) == 0)
 			break;
@@ -384,10 +378,6 @@ sdhcmd(SDio *io, SDiocmd *cmd, u32int arg, u32int *resp)
 		cmdr |= CmdDatexp | CmdPrvdatwait;
 		if((cmd->data & 1) == 0)
 			cmdr |= CmdDatwr;
-		if(cmd->data > 2){
-			cmdr |= CmdSendstop;
-			c->autostop = 1;
-		}
 	}
 
 	c->datapending = cmd->data != 0;
@@ -456,14 +446,18 @@ static void
 sdhio(SDio *io, int write, uchar *buf, int len)
 {
 	Ctlr *c;
+	volatile u32int *fifo, *sts;
 	u32int st, x, intr;
 	uchar *p;
-	int cnt, n;
+	int cnt, n, orig;
 	ulong now;
 
 	c = io->aux;
 	p = buf;
+	orig = len;
 	now = m->ticks;
+	fifo = &c->regs[c->fifo];
+	sts = &c->regs[Status];
 
 	if(write){
 		while(len > 0){
@@ -492,41 +486,57 @@ sdhio(SDio *io, int write, uchar *buf, int len)
 			}
 		}
 	} else {
-		while(len > 0){
-			st = rd32(c, Status);
-			cnt = (st & StatusFifocnt) >> 17;
-			if(cnt > 0){
-				x = rd32(c, c->fifo);
-				if(len >= 4){
-					p[0] = x;
-					p[1] = x >> 8;
-					p[2] = x >> 16;
-					p[3] = x >> 24;
-					p += 4;
-					len -= 4;
-				} else {
-					for(n = 0; n < len; n++)
-						p[n] = x >> (8*n);
-					len = 0;
-				}
-			} else {
+		/*
+		 * Drain every word the FIFO holds before polling again:
+		 * a fenced Status read per word is slower than the 50MHz
+		 * card, and the RX FIFO then overruns (reported as a data
+		 * CRC error).  When it runs dry, spin rather than sleep for
+		 * 10us, or the next block can overrun us.
+		 */
+		while(len >= 4){
+			cnt = (*sts & StatusFifocnt) >> 17;
+			if(cnt == 0){
 				intr = rd32(c, Rintsts);
 				if(intr & IntErr)
 					goto ioerr;
 				if((long)(m->ticks - now) > 5*HZ)
 					goto timeout;
-				microdelay(10);
+				continue;
 			}
+			if(cnt > len/4)
+				cnt = len/4;
+			while(cnt-- > 0){
+				x = *fifo;
+				p[0] = x;
+				p[1] = x >> 8;
+				p[2] = x >> 16;
+				p[3] = x >> 24;
+				p += 4;
+				len -= 4;
+			}
+		}
+		if(len > 0){
+			while(((*sts & StatusFifocnt) >> 17) == 0){
+				intr = rd32(c, Rintsts);
+				if(intr & IntErr)
+					goto ioerr;
+				if((long)(m->ticks - now) > 5*HZ)
+					goto timeout;
+			}
+			x = *fifo;
+			for(n = 0; n < len; n++)
+				p[n] = x >> (8*n);
+			len = 0;
 		}
 	}
 
 	now = m->ticks;
 	for(;;){
 		intr = rd32(c, Rintsts);
-		if(intr & IntDataover)
-			break;
 		if(intr & IntErr)
 			goto ioerr;
+		if(intr & IntDataover)
+			break;
 		if((long)(m->ticks - now) > 5*HZ)
 			goto timeout;
 		microdelay(10);
@@ -536,16 +546,17 @@ sdhio(SDio *io, int write, uchar *buf, int len)
 	return;
 
 ioerr:
-	print("sdjh7110: %s error intr %#ux status %#ux\n",
-		write? "write": "read", intr, rd32(c, Status));
+	print("sdjh7110: %s error intr %#ux status %#ux at %d/%d\n",
+		write? "write": "read", intr, rd32(c, Status), orig-len, orig);
 	c->datapending = 0;
 	c->nerr++;
 	sdhfifoabort(c);
 	error(Eio);
 
 timeout:
-	print("sdjh7110: %s timeout intr %#ux status %#ux\n",
-		write? "write": "read", rd32(c, Rintsts), rd32(c, Status));
+	print("sdjh7110: %s timeout intr %#ux status %#ux at %d/%d\n",
+		write? "write": "read", rd32(c, Rintsts), rd32(c, Status),
+		orig-len, orig);
 	c->datapending = 0;
 	sdhfifoabort(c);
 	error(Eio);
