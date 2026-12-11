@@ -592,7 +592,10 @@ ethinit(Ether *edev)
 		microdelay(1000);
 	}
 	if(timeout == 1000){
-		print("dwqe: ERROR DMA reset timed out\n");
+		print("dwqe: ERROR DMA reset timed out: busmode %#ux, "
+			"config %#ux, hwfeat1 %#ux\n",
+			rd32(c->regs, DmaBusMode), rd32(c->regs, GmacConfig),
+			rd32(c->regs, GmacHwFeature1));
 		return -1;
 	}
 
