@@ -51,6 +51,7 @@ enum {					/* Iir */
 	Ithre		= 0x02,		/* THR empty */
 	Irda		= 0x04,		/* received data available */
 	Irls		= 0x06,		/* receive line status */
+	Ibusy		= 0x07,		/* DesignWare busy detect; read USR */
 	Ictoi		= 0x0c,		/* character timeout indication */
 };
 
@@ -530,6 +531,8 @@ i8250interrupt(Ureg*, void* arg)
 	if(ctlr->io == nil)
 		return;
 
+	iir = csr8r(ctlr, Iir);
+
 	/*
 	 * Cap the iteration count so a stuck IIR can't pin this CPU.  An
 	 * unpowered or mis-clocked PXA UART can return 0x00 from every
@@ -538,37 +541,33 @@ i8250interrupt(Ureg*, void* arg)
 	 * drain any sensible burst.
 	 */
 	trips = 64;
-	for(iir = csr8r(ctlr, Iir); !(iir & Ip) && trips-- > 0;
-	    iir = csr8r(ctlr, Iir)){
-		switch(iir & IirMASK){
-		case Ims:		/* modem status: just clear */
-			csr8r(ctlr, Msr);
+	for(;;){
+		/*
+		 * DesignWare APB busy detect.  Its IID, 0x07, includes the
+		 * 16550 "no interrupt pending" bit, and IirMASK would fold
+		 * it into line status, so it must be tested before Ip.
+		 * Reading USR clears the busy condition.
+		 */
+		if((iir & (IirMASK|Ip)) == Ibusy){
+			csr8r(ctlr, Usr);
+		} else if(iir & Ip){
 			break;
-		case Ithre:		/* THR empty: kick TX */
-			uartkick(uart);
-			break;
-		case Irda:		/* RX data available */
-		case Irls:		/* RX line status (errors latched in LSR) */
-		case Ictoi:		/* RX timeout (FIFO has stuck bytes) */
-			/*
-			 * Always read LSR first to clear any latched error
-			 * bits (Oe/Pe/Fe/Bi/FIFOerr); otherwise an Irls without
-			 * Dr=1 would re-assert IIR forever.
-			 */
-			lsr = csr8r(ctlr, Lsr);
-			if(lsr & (FIFOerr|Oe))
-				uart->oerr++;
-			if(lsr & Pe)
-				uart->perr++;
-			if(lsr & Fe)
-				uart->ferr++;
-			while(lsr & Dr){
-				r = csr8r(ctlr, Rbr);
-				if(!(lsr & (Bi|Fe|Pe))){
-					if(r == '\r')
-						r = '\n';
-					uartrecv(uart, (u8int)r);
-				}
+		} else {
+			switch(iir & IirMASK){
+			case Ims:		/* modem status: just clear */
+				csr8r(ctlr, Msr);
+				break;
+			case Ithre:		/* THR empty: kick TX */
+				uartkick(uart);
+				break;
+			case Irda:		/* RX data available */
+			case Irls:		/* RX line status (errors latched in LSR) */
+			case Ictoi:		/* RX timeout (FIFO has stuck bytes) */
+				/*
+				 * Always read LSR first to clear any latched error
+				 * bits (Oe/Pe/Fe/Bi/FIFOerr); otherwise an Irls without
+				 * Dr=1 would re-assert IIR forever.
+				 */
 				lsr = csr8r(ctlr, Lsr);
 				if(lsr & (FIFOerr|Oe))
 					uart->oerr++;
@@ -576,14 +575,39 @@ i8250interrupt(Ureg*, void* arg)
 					uart->perr++;
 				if(lsr & Fe)
 					uart->ferr++;
+				/*
+				 * DesignWare APB can assert RX timeout with no data in
+				 * the FIFO.  A read of RBR clears it; otherwise the
+				 * timeout re-asserts forever.
+				 */
+				if(!(lsr & (Dr|Bi)))
+					csr8r(ctlr, Rbr);
+				while(lsr & Dr){
+					r = csr8r(ctlr, Rbr);
+					if(!(lsr & (Bi|Fe|Pe))){
+						if(r == '\r')
+							r = '\n';
+						uartrecv(uart, (u8int)r);
+					}
+					lsr = csr8r(ctlr, Lsr);
+					if(lsr & (FIFOerr|Oe))
+						uart->oerr++;
+					if(lsr & Pe)
+						uart->perr++;
+					if(lsr & Fe)
+						uart->ferr++;
+				}
+				break;
+			default:
+				/* not all IIR codes are documented for every variant; just clear */
+				csr8r(ctlr, Lsr);
+				csr8r(ctlr, Rbr);
+				break;
 			}
-			break;
-		default:
-			/* not all IIR codes are documented for every variant; just clear */
-			csr8r(ctlr, Lsr);
-			csr8r(ctlr, Rbr);
-			break;
 		}
+		if(--trips <= 0)
+			break;
+		iir = csr8r(ctlr, Iir);
 	}
 }
 
@@ -664,7 +688,9 @@ i8250enable(Uart* uart, int ie)
 				csr8o(ctlr, Fcr, FIFOena);
 			ctlr->poll = 1;
 			pollctlr = ctlr;
-			addclock0link(i8250poll, 1000/HZ);
+			/* 1 ms: the JH7110 dw-apb FIFO is 16 bytes, which
+			 * fills in 1.4 ms at 115200. */
+			addclock0link(i8250poll, 1);
 			ctlr->iena = 1;
 			print("uarti8250: input polling enabled on %s\n", uart->name);
 		}

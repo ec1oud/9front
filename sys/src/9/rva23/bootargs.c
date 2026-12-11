@@ -1419,8 +1419,15 @@ fixconsoleconf(void)
 	for(j = 0; j < ndtbuarts; j++){
 		if(!dtbuarts[j].isconsole)
 			continue;
+		/*
+		 * A console UART with no serialN alias is still the serial
+		 * console; name it eia0 so the conventional console=0 works
+		 * and bootrc's /dev/eia$console exists.
+		 */
+		if(dtbuarts[j].aliasidx < 0)
+			dtbuarts[j].aliasidx = 0;
 		snprint(consoleidx, sizeof consoleidx, "%d",
-			dtbuarts[j].aliasidx >= 0 ? dtbuarts[j].aliasidx : 32 + j);
+			dtbuarts[j].aliasidx);
 		print("bootargsinit: console %q is not a serial index, using eia%s\n",
 			v, consoleidx);
 		confval[i] = consoleidx;

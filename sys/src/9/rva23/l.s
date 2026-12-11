@@ -11,6 +11,14 @@
 #define SATP_SV39	(8ULL<<60)
 #define MAKE_SATP(x)	(SATP_SV39|((x)>>12))
 
+/* Number of low hart ids the SoC does not offer as application harts;
+ * see soc.hobbled and the vf2 configuration. */
+#ifdef HART0HOBBLED
+#define FIRSTHART	1
+#else
+#define FIRSTHART	0
+#endif
+
 /*
 	MOV	$_start(SB), R12
 	MOV $0, R16
@@ -73,15 +81,17 @@ TEXT	_start(SB), 1, $-4
 	WORD $0			/* res3 */
 
 	/*
-	 * cpu0 is the lowest hart that SBI will start.  The hart SBI
-	 * booted starts each lower hart here in turn; once one starts,
-	 * it stops without touching memory, since both would run on
-	 * the boot stack below.  If none will, it is cpu0 itself.
+	 * cpu0 is the lowest non-hobbled hart that SBI will start.  The
+	 * hart SBI booted starts each lower usable hart here in turn;
+	 * once one starts, it stops without touching memory, since both
+	 * would run on the boot stack below.  If none will, it is cpu0
+	 * itself.  Harts below HART0HOBBLED are management cores (the
+	 * VF2's S7) with no S-mode interrupt context and are never used.
 	 * SBI preserves all but a0 and a1.
 	 */
 	MOV	R10, R13		/* hartid */
 	MOV	R11, R12		/* the DTB, a1 of the hart started */
-	MOV	$0, R14
+	MOV	$FIRSTHART, R14
 _tryhart:
 	BEQ	R14, R13, _boot1
 	MOV	R14, R10

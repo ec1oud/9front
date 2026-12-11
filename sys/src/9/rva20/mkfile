@@ -1,5 +1,5 @@
 CONF=rva20
-CONFLIST=rva20 rva20cpuwait bvf bvfcpuwait
+CONFLIST=rva20 rva20cpuwait bvf bvfcpuwait vf2 vf2cpuwait
 
 # The kernel in ../rva23 for RVA20 harts (RV64GC), which lack the
 # Sstc, Zicbom and Svpbmt extensions RVA23 mandates: with this
@@ -9,13 +9,20 @@ CONFLIST=rva20 rva20cpuwait bvf bvfcpuwait
 # mkmodules).  Configurations:
 #	rva20	QEMU virt with Sstc, Zicbom and Svpbmt off
 #	bvf	BeagleV-Fire (Microchip PolarFire SoC, mpfs/)
+#	vf2	StarFive VisionFive 2 (JH7110, jh7110/)
 # loadaddr is the link address; the kernel runs in place wherever it
 # is loaded (see ../rva23/mkfile): 0x80200000 for QEMU's OpenSBI and
-# for the HSS and u-boot's booti on the PolarFire.
-loadaddr=0x80200000
+# for the HSS and u-boot's booti on the PolarFire; the VisionFive 2's
+# DRAM starts at 0x40000000 and u-boot's booti relocates the image to
+# ram_base + the header's 2MB text_offset.
 
 objtype=riscv64
 </$objtype/mkfile
+
+loadaddr=`{if(~ $CONF vf2 vf2cpuwait) echo 0x40200000; if not echo 0x80200000}
+# hart 0 is the S7 management core and lacks an S-mode PLIC context;
+# do not make it the boot hart.
+AFLAGS=`{if(~ $CONF vf2 vf2cpuwait) echo -DHART0HOBBLED}
 
 CFLAGS=-I. -I../rva23 $CFLAGS
 
@@ -110,6 +117,9 @@ rva20cpuwait: rva20
 bvfcpuwait: bvf
 	cp $prereq $target
 
+vf2cpuwait: vf2
+	cp $prereq $target
+
 $p$CONF $p$CONF.elf $p$CONF.elf.sym:D:	$OBJ $CONF.$O $LIB
 	$LD -s -l -o $p$CONF -H6 -R0x1000 -T$loadaddr $prereq
 	# ELF for kexec
@@ -148,6 +158,9 @@ init9.$O:	../rva23/init9.s
 
 <mkmodules
 <../rva23/mkmodules
+
+socvf2.$O: ../rva20/jh7110/socvf2.c
+	$CC $CFLAGS -I. ../rva20/jh7110/socvf2.c
 <../boot/bootmkfile
 <../port/portmkfile
 <|../port/mkbootrules $CONF
