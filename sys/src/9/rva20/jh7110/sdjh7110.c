@@ -533,10 +533,24 @@ sdhio(SDio *io, int write, uchar *buf, int len)
 	now = m->ticks;
 	for(;;){
 		intr = rd32(c, Rintsts);
+		/*
+		 * Once DATAOVER is set the byte count is satisfied.  The card
+		 * keeps streaming the next block until CMD12, and that partial
+		 * block sets DCRC; it is not part of what we asked for.  A real
+		 * CRC error before the byte count is met is caught above.
+		 */
+		if(intr & IntDataover){
+			if(intr & (IntErr & ~IntDcrc))
+				goto ioerr;
+			if(intr & IntDcrc){
+				sdhfifoabort(c);	/* drop the trailing block */
+				c->datapending = 0;
+				return;
+			}
+			break;
+		}
 		if(intr & IntErr)
 			goto ioerr;
-		if(intr & IntDataover)
-			break;
 		if((long)(m->ticks - now) > 5*HZ)
 			goto timeout;
 		microdelay(10);
