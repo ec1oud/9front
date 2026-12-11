@@ -169,6 +169,8 @@ struct Ctlr {
 	int	rxprodi, rxconsi, txi, txcons;
 	int	attach;
 	int	dmarunning;
+	int	rmii;		/* 100M RMII, else 1000M RGMII */
+	int	speed;
 	int	promisc;
 	int	allmulti;
 	int	irq;
@@ -233,12 +235,12 @@ dwqesetfilter(Ctlr *c, int promisc, int allmulti)
 
 /* MAC config speed bits: RMII is 100M, RGMII is 1000M */
 static u32int
-gmaccfg(void)
+gmaccfg(Ctlr *c)
 {
 	u32int v;
 
 	v = GmacConfigDm;
-	if(vf2gmacrmii)
+	if(c->rmii)
 		v |= GmacConfigPs | GmacConfigFes;
 	return v;
 }
@@ -624,7 +626,7 @@ ethinit(Ether *edev)
 	/* speed/duplex from the clock mux; U-boot left the PHY up */
 	wreg(c->regs, GmacConfig,
 		GmacConfigJd | GmacConfigBe | GmacConfigDcrs
-		| GmacConfigAcs | GmacConfigCst | gmaccfg());
+		| GmacConfigAcs | GmacConfigCst | gmaccfg(c));
 	wreg(c->regs, GmacPhyif, GmacPhyifLud | GmacPhyifTc);
 
 	/* descriptor rings, cache-line aligned */
@@ -696,7 +698,7 @@ ethproc(void *ved)
 
 	wreg(c->regs, GmacConfig,
 		GmacConfigJd | GmacConfigBe | GmacConfigDcrs
-		| GmacConfigAcs | GmacConfigCst | gmaccfg()
+		| GmacConfigAcs | GmacConfigCst | gmaccfg(c)
 		| GmacConfigTe | GmacConfigRe);
 	wreg(c->regs, DmaChanBase + DmaChanTxControl,
 		(DmaPbl << 16) | DmaControlSt);
@@ -710,10 +712,10 @@ ethproc(void *ved)
 		DmaIntrNie | DmaIntrTie | DmaIntrRie
 		| DmaIntrRbu | DmaIntrAie | DmaIntrFbe);
 
-	ethersetspeed(edev, vf2gmacrmii ? 100 : 1000);
+	ethersetspeed(edev, c->speed);
 	ethersetlink(edev, 1);
 	print("dwqe: %s link assumed up %dMbps FD\n",
-		edev->name, vf2gmacrmii ? 100 : 1000);
+		edev->name, c->speed);
 
 	for(;;)
 		tsleep(&up->sleep, return0, nil, 1000);
@@ -727,11 +729,11 @@ etherpnp(Ether *edev)
 	Ctlr *ct;
 	Dtbether *de;
 	uvlong base, size;
-	int irq, i, n;
+	int irq, i, k, n;
 	static uchar zero[Eaddrlen];
 
-	/* the VF2 has one wired port, ethernet1 (GMAC1) */
-	if(edev->ctlrno != 0)
+	/* the DT has GMAC0 then GMAC1; etherN follows that order */
+	if(edev->ctlrno < 0 || edev->ctlrno >= Ndwqe)
 		return -1;
 	ct = &dwqectlr[edev->ctlrno];
 	if(ct->regs != nil)
@@ -739,7 +741,7 @@ etherpnp(Ether *edev)
 
 	de = nil;
 	n = dtbnether();
-	for(i = 0; i < n; i++){
+	for(i = k = 0; i < n; i++){
 		Dtbether *d = dtbether(i);
 
 		if(d == nil || !d->ok)
@@ -749,13 +751,13 @@ etherpnp(Ether *edev)
 		if(strstr(d->compatible, "eqos") == nil
 		   && strstr(d->compatible, "dwmac") == nil)
 			continue;
-		if(d->base != 0x16040000UL && d->aliasidx != 1)
-			continue;
-		de = d;
-		break;
+		if(k++ == edev->ctlrno){
+			de = d;
+			break;
+		}
 	}
 	if(de == nil){
-		dprint("dwqe: no JH7110 GMAC1 in DTB\n");
+		dprint("dwqe: no JH7110 GMAC for ether%d\n", edev->ctlrno);
 		return -1;
 	}
 
@@ -764,6 +766,9 @@ etherpnp(Ether *edev)
 	irq = de->irq;
 
 	vf2gmacclk();
+	ct->rmii = base == 0x16040000UL && vf2gmacrmii;
+	ct->speed = ct->rmii ? 100 : 1000;
+
 	ct->regs = (u32int*)vmap(base, size);
 	if(ct->regs == nil){
 		print("dwqe: ERROR vmap(%#llux) failed\n", base);
@@ -778,7 +783,7 @@ etherpnp(Ether *edev)
 	edev->transmit = ethtx;
 	edev->ifstat = ethifstat;
 	edev->arg = edev;
-	edev->mbps = vf2gmacrmii ? 100 : 1000;
+	edev->mbps = ct->speed;
 
 	if(de->hasmac && memcmp(de->mac, zero, Eaddrlen) != 0)
 		memmove(edev->ea, de->mac, Eaddrlen);
