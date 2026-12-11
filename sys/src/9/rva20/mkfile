@@ -161,6 +161,9 @@ init9.$O:	../rva23/init9.s
 
 socvf2.$O: ../rva20/jh7110/socvf2.c
 	$CC $CFLAGS -I. ../rva20/jh7110/socvf2.c
+
+etherdwqe.$O: ../rva20/jh7110/etherdwqe.c
+	$CC $CFLAGS -I. ../rva20/jh7110/etherdwqe.c
 <../boot/bootmkfile
 <../port/portmkfile
 <|../port/mkbootrules $CONF

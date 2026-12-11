@@ -21,6 +21,7 @@ dev
 link
 	loopbackmedium
 	ethermedium
+	etherdwqe
 
 ip
 	tcp
