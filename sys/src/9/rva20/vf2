@@ -13,6 +13,7 @@ dev
 	tls
 	cap
 	fs
+	dtracy
 	ether	netif
 	ip	arp chandial ip ipv6 ipaux iproute netlog nullmedium pktmedium inferno
 	uart
@@ -27,14 +28,21 @@ link
 ip
 	tcp
 	udp
+	il
 	ipifc
 	icmp
 	icmp6
+	igmp
+	ipmux
 
 misc
 	sdmmc
 	uarti8250
 	socvf2
+
+	dtracysys
+	dtracytimer
+	dtracydev
 
 port
 	int cpuserver = 0;
