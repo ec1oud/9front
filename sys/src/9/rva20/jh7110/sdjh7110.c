@@ -109,7 +109,8 @@ enum {					/* Rintsts / Intmask */
 	IntResperr	= 1U << 1,
 	IntCd		= 1U << 0,
 
-	IntErr		= IntEbe|IntAcd|IntSbe|IntHle|IntFrun|IntHto
+	/* ACD is auto-command done, not an error */
+	IntErr		= IntEbe|IntSbe|IntHle|IntFrun|IntHto
 			|IntDrto|IntRto|IntDcrc|IntRcrc|IntResperr,
 	Allintclr	= 0x1ffff,
 };
@@ -223,6 +224,13 @@ sdhclk(Ctlr *c, ulong speed)
 	}
 	if(speed > c->bus_hz)
 		speed = c->bus_hz;
+	/*
+	 * Keep the card at half its 50MHz rating for now: the polled
+	 * PIO path is only proven reliable at 25MHz.  IDMAC (or a
+	 * careful re-test) is needed before going faster.
+	 */
+	if(speed > 25000000)
+		speed = 25000000;
 	c->speed = speed;
 	div = c->bus_hz / speed;
 	if(c->bus_hz % speed != 0 && c->bus_hz > speed)
@@ -634,6 +642,7 @@ static SDio iosd = {
 	.iosetup = sdhiosetup,
 	.io	= sdhio,
 	.bus	= sdhbus,
+	.nomultiread = 1,	/* multi-block reads lose the block sync */
 	.aux	= &sdctlr,
 };
 
