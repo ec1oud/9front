@@ -27,6 +27,7 @@
 #include "dat.h"
 #include "fns.h"
 #include "../port/pci.h"
+#include "../pcihost.h"
 #include "k1fns.h"
 
 enum {
@@ -71,6 +72,10 @@ enum {
 	AtuUpperLimit	= 0x020/4,
 	AtuEnable	= 1u<<31,
 	AtuTypeCfg0	= 0x4,
+	AtuTypeCfg1	= 0x5,
+	AtuStride	= 0x200/4,	/* unrolled region spacing */
+	AtuInbound	= 0x100/4,
+	AtuRegions	= 8,
 
 	/* PHY registers; lane1 is 0x400 bytes above lane0 */
 	PhyLane1	= 0x400/4,
@@ -98,6 +103,7 @@ struct Pcieport {
 	char	*name;
 	uvlong	dbi, atu, config;
 	uvlong	apmu, conf0, ahb, phy, phy0;
+	uvlong	mem, memsize;
 	uint	nlanes;
 	u32int	*dbi_r, *atu_r, *conf_r;
 	u32int	*apmu_r, *conf0_r, *ahb_r, *phy_r, *phy0_r;
@@ -108,17 +114,21 @@ static Pcieport ports[] = {
 		"pcieb",
 		0xca400000, 0xca700000, 0x9f000000,
 		0xd4282bd4, 0xd4282bcc, 0xc0c20000, 0xc0c10000, 0xc0b10000,
+		0x90000000, 0xf000000,
 		2,
 	},
 	{
 		"pciec",
 		0xca800000, 0xcab00000, 0xb7000000,
 		0xd4282bdc, 0xd4282bcc, 0xc0d20000, 0xc0d10000, 0xc0b10000,
+		0xa0000000, 0x17000000,
 		1,
 	},
 };
 
+static Pcieport *pciport;
 static int combo_done;
+static int pcidone;
 
 /*
  * Bring the combo PHY up far enough for its receiver-termination
@@ -268,42 +278,98 @@ rcsetup(Pcieport *p)
 }
 
 /*
- * Read a config word.  The root port's own space is in DBI; a device
- * behind it needs an iATU window pointing at that bus, device and
- * function, after which the local config window serves the register.
+ * Config-space access.  The root port's own space is in DBI; a
+ * device behind it needs an iATU window pointed at that bus, device
+ * and function, after which the local config window serves the
+ * register.
  */
-static u32int
-cfgread(Pcieport *p, int bus, int dev, int fn, int reg)
+static int
+k1cfg(int tbdf, int rno, int data, int read, int size)
 {
-	u32int target;
-	ulong hip;
-	int i;
+	Pcieport *p;
+	uchar *b;
+	u32int target, hip;
+	int bus, dev, fn, i, reg;
 
-	if(bus == 0)
-		return p->dbi_r[reg/4];
-
-	target = (u32int)bus<<24 | (u32int)dev<<19 | (u32int)fn<<16;
-	hip = p->config + ConfigSize - 1;
-	p->atu_r[AtuLowerBase] = p->config;
-	p->atu_r[AtuUpperBase] = 0;
-	p->atu_r[AtuLimit] = hip;
-	p->atu_r[AtuUpperLimit] = 0;
-	p->atu_r[AtuLowerTarget] = target;
-	p->atu_r[AtuUpperTarget] = 0;
-	coherence();
-	p->atu_r[AtuCtrl1] = AtuTypeCfg0;
-	p->atu_r[AtuCtrl2] = AtuEnable;
-	coherence();
-
-	for(i = 0; i < 100; i++){
-		if(p->atu_r[AtuCtrl2] & AtuEnable)
-			break;
-		delay(1);
+	p = pciport;
+	if(p == nil)
+		return read? -1: data;
+	bus = BUSBNO(tbdf);
+	dev = BUSDNO(tbdf);
+	fn = BUSFNO(tbdf);
+	if(bus == 0){
+		if(dev != 0 || fn != 0)
+			return read? -1: data;
+		b = (uchar*)p->dbi_r;
+	}else{
+		/*
+		 * The config aperture is served by outbound region 0; its
+		 * target carries the bus in bits 31:24, device in 23:19 and
+		 * function in 18:16.  A PCIe link has only device 0
+		 * (multifunction devices use function numbers), so the scan
+		 * probes device 0 only (see pcimaxdno below).
+		 */
+		reg = 0;
+		target = (u32int)bus<<24 | (u32int)dev<<19 | (u32int)fn<<16;
+		hip = (u32int)(p->config + ConfigSize - 1);
+		p->atu_r[reg + AtuLowerBase] = (u32int)p->config;
+		p->atu_r[reg + AtuUpperBase] = 0;
+		p->atu_r[reg + AtuLimit] = hip;
+		p->atu_r[reg + AtuUpperLimit] = 0;
+		p->atu_r[reg + AtuLowerTarget] = target;
+		p->atu_r[reg + AtuUpperTarget] = 0;
+		coherence();
+		p->atu_r[reg + AtuCtrl1] = bus == 1? AtuTypeCfg0: AtuTypeCfg1;
+		p->atu_r[reg + AtuCtrl2] = AtuEnable;
+		coherence();
+		for(i = 0; i < 100; i++){
+			if(p->atu_r[reg + AtuCtrl2] & AtuEnable)
+				break;
+			delay(1);
+		}
+		b = (uchar*)p->conf_r;
 	}
-	if(i == 100)
-		print("pciek1x: %s config iATU did not enable\n", p->name);
-	return p->conf_r[reg/4];
+	if(read){
+		switch(size){
+		case 1:	return b[rno];
+		case 2:	return *(u16int*)(b+rno);
+		case 4:	return *(u32int*)(b+rno);
+		}
+	}else{
+		switch(size){
+		case 1:	b[rno] = data; break;
+		case 2:	*(u16int*)(b+rno) = data; break;
+		case 4:	*(u32int*)(b+rno) = data; break;
+		}
+		coherence();
+	}
+	return read? -1: data;
 }
+
+static int
+k1cfgrw8(int tbdf, int rno, int data, int read)
+{
+	return k1cfg(tbdf, rno, data, read, 1);
+}
+
+static int
+k1cfgrw16(int tbdf, int rno, int data, int read)
+{
+	return k1cfg(tbdf, rno, data, read, 2);
+}
+
+static int
+k1cfgrw32(int tbdf, int rno, int data, int read)
+{
+	return k1cfg(tbdf, rno, data, read, 4);
+}
+
+static Pcihost k1host = {
+	"k1-dwc",
+	k1cfgrw8,
+	k1cfgrw16,
+	k1cfgrw32,
+};
 
 static int
 portmap(Pcieport *p)
@@ -323,6 +389,57 @@ portmap(Pcieport *p)
 		return -1;
 	}
 	return 0;
+}
+
+/*
+ * Register this port as the active host bridge and enumerate it.
+ * Only one port can be enumerated: the PCI core keeps one bus-number
+ * space and one config backend.
+ */
+static void
+k1pciinit(Pcieport *p)
+{
+	Pcidev *root;
+	uvlong base, used;
+	ulong ioa;
+	int i;
+
+	pciport = p;
+	pcihostregister(&k1host);
+	fmtinstall('T', tbdffmt);
+	/* a PCIe link has only device 0; probing dev>0 reads phantoms */
+	pcimaxdno = 0;
+
+	/*
+	 * u-boot may have left translation windows set up for its own
+	 * boot device, and a window it owns can shadow the one we set
+	 * for a config access.  Disable them all first.
+	 */
+	for(i = 0; i < AtuRegions; i++){
+		p->atu_r[i*AtuStride + AtuCtrl2] = 0;
+		p->atu_r[AtuInbound + i*AtuStride + AtuCtrl2] = 0;
+	}
+	coherence();
+
+	pciscan(0, &root, nil);
+	if(root == nil){
+		print("pciek1x: %s no devices\n", p->name);
+		return;
+	}
+
+	base = p->mem;
+	ioa = 0;
+	pcibusmap(root, &base, &ioa, 0);
+	used = base - p->mem;
+	if(used > p->memsize)
+		print("pciek1x: %s BARs need %#llux, window %#llux\n",
+			p->name, used, p->memsize);
+	base = p->mem;
+	ioa = 0;
+	pcibusmap(root, &base, &ioa, 1);
+
+	if(getconf("*pcihinv"))
+		pcihinv(root);
 }
 
 static void
@@ -373,14 +490,11 @@ bringup(Pcieport *p)
 		return;
 	}
 	print("pciek1x: %s link up\n", p->name);
-
 	rcsetup(p);
-
-	v = cfgread(p, 0, 0, 0, PciVID);
-	print("pciek1x: %s root %#ux:%#ux\n", p->name, v & 0xffff, v>>16);
-	v = cfgread(p, 1, 0, 0, PciVID);
-	print("pciek1x: %s dev1 %#ux:%#ux class %#ux\n", p->name,
-		v & 0xffff, v>>16, cfgread(p, 1, 0, 0, PciCCRb)>>24);
+	if(!pcidone){
+		pcidone = 1;
+		k1pciinit(p);
+	}
 }
 
 void

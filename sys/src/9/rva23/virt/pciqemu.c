@@ -5,6 +5,7 @@
 #include "fns.h"
 #include "io.h"
 #include "../port/pci.h"
+#include "../pcihost.h"
 
 #define ECAMSIZE 0x01000000	/* map at most 16 buses */
 
@@ -20,6 +21,37 @@ static uchar *ecam;
 static ulong ecamsize;
 static uvlong mmiobase, mmiosize;
 static Intvec vec[32];
+static Pcihost *pcihost;
+
+void
+pcihostregister(Pcihost *h)
+{
+	pcihost = h;
+}
+
+int
+pcicfgrw32(int tbdf, int rno, int data, int read)
+{
+	if(pcihost == nil || pcihost->cfgrw32 == nil)
+		return read? -1: data;
+	return pcihost->cfgrw32(tbdf, rno, data, read);
+}
+
+int
+pcicfgrw16(int tbdf, int rno, int data, int read)
+{
+	if(pcihost == nil || pcihost->cfgrw16 == nil)
+		return read? -1: data;
+	return pcihost->cfgrw16(tbdf, rno, data, read);
+}
+
+int
+pcicfgrw8(int tbdf, int rno, int data, int read)
+{
+	if(pcihost == nil || pcihost->cfgrw8 == nil)
+		return read? -1: data;
+	return pcihost->cfgrw8(tbdf, rno, data, read);
+}
 
 static void*
 cfgaddr(int tbdf, int rno)
@@ -32,8 +64,8 @@ cfgaddr(int tbdf, int rno)
 	return ecam + off + rno;
 }
 
-int
-pcicfgrw32(int tbdf, int rno, int data, int read)
+static int
+ecamcfgrw32(int tbdf, int rno, int data, int read)
 {
 	u32int *p;
 
@@ -48,8 +80,8 @@ pcicfgrw32(int tbdf, int rno, int data, int read)
 	return data;
 }
 
-int
-pcicfgrw16(int tbdf, int rno, int data, int read)
+static int
+ecamcfgrw16(int tbdf, int rno, int data, int read)
 {
 	u16int *p;
 
@@ -64,8 +96,8 @@ pcicfgrw16(int tbdf, int rno, int data, int read)
 	return data;
 }
 
-int
-pcicfgrw8(int tbdf, int rno, int data, int read)
+static int
+ecamcfgrw8(int tbdf, int rno, int data, int read)
 {
 	u8int *p;
 
@@ -205,6 +237,13 @@ mem32window(Dtbnode *n, uvlong *base, uvlong *size)
 /*
  * QEMU virt's host bridge; the INTx lines are virt's too
  */
+static Pcihost qemuops = {
+	"qemu-ecam",
+	ecamcfgrw8,
+	ecamcfgrw16,
+	ecamcfgrw32,
+};
+
 void
 pciqemulink(void)
 {
@@ -225,5 +264,6 @@ pciqemulink(void)
 	ecam = vmap(n->base, ecamsize);
 	if(ecam == nil)
 		panic("pci: %#llux: can't map ecam", n->base);
+	pcihostregister(&qemuops);
 	pcicfginit();
 }
