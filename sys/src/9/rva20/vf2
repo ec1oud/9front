@@ -18,6 +18,7 @@ dev
 	ip	arp chandial ip ipv6 ipaux iproute netlog nullmedium pktmedium inferno
 	uart
 	sd
+	gpio	gpio
 
 link
 	loopbackmedium
@@ -39,6 +40,7 @@ misc
 	sdmmc
 	uarti8250
 	socvf2
+	gpiojh7110
 
 	dtracysys
 	dtracytimer

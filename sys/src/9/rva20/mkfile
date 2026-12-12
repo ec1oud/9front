@@ -167,6 +167,9 @@ etherdwqe.$O: ../rva20/jh7110/etherdwqe.c
 
 sdjh7110.$O: ../rva20/jh7110/sdjh7110.c
 	$CC $CFLAGS -I. ../rva20/jh7110/sdjh7110.c
+
+gpiojh7110.$O: ../rva20/jh7110/gpiojh7110.c
+	$CC $CFLAGS -I. ../rva20/jh7110/gpiojh7110.c
 <../boot/bootmkfile
 <../port/portmkfile
 <|../port/mkbootrules $CONF
