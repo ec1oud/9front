@@ -21,7 +21,7 @@
 #define Rbsz	ROUNDUP(sizeof(Etherpkt)+16, 64)
 
 enum {
-	Nrxd		= 1024,	/* ring length is a 10-bit field */
+	Nrxd		= 512,	/* this IP's ring-length field tops out here */
 	Ntxd		= 512,
 	Txirqevery	= 64,
 	Rxirqevery	= 16,
