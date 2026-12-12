@@ -35,6 +35,7 @@ link
 	ethervirtio10 virtio10mem pci
 	etherdwqe
 	sdjh7110
+	gpiojh7110
 #	ethersink
 	ethermedium
 	loopbackmedium
