@@ -141,6 +141,26 @@ enum {
 	GmacHwRxFifoSize	= 0x0000001f,	/* HW_FEATURE1 bits [4:0] */
 };
 
+/* MMC counters, at 0x0700; the offsets are relative to it */
+enum {
+	MmcBase			= 0x0700/4,
+
+	MmcTxOctets		= 0x14/4,
+	MmcTxFrames		= 0x18/4,
+	MmcTxUnderflow		= 0x48/4,
+	MmcTxCarrier		= 0x60/4,
+
+	MmcRxFrames		= 0x80/4,
+	MmcRxOctets		= 0x84/4,
+	MmcRxCrc		= 0x94/4,
+	MmcRxAlign		= 0x98/4,
+	MmcRxRun		= 0x9c/4,
+	MmcRxLength		= 0xc8/4,
+	MmcRxFifoOverflow	= 0xd4/4,
+	MmcRxWatchdog		= 0xdc/4,
+	MmcRxError		= 0xe0/4,
+};
+
 /* Descriptor bits; four u32int words per descriptor. */
 enum {
 	Tdes2Buf1SizeMask	= 0x3fff,	/* [13:0] */
@@ -188,6 +208,7 @@ struct Ctlr {
 	Lock	txlock;
 	Lock	rxlock;
 	u32int	irqseen;
+	u32int	irqs;
 	u32int	rxframes;
 	u32int	txdone;
 	int	statstick;
@@ -449,11 +470,27 @@ ethifstat(void *arg, char *p, char *e)
 		c->txi, c->txcons, ntx, c->txdone);
 	p = seprint(p, e, "rx: prod %d cons %d bufs %d frames %ud\n",
 		c->rxprodi, c->rxconsi, nrx, c->rxframes);
-	p = seprint(p, e, "irq bits seen %#ux status %#ux intren %#ux\n",
-		c->irqseen,
+	p = seprint(p, e, "irq bits seen %#ux irqs %ud status %#ux intren %#ux\n",
+		c->irqseen, c->irqs,
 		rd32(c->regs, DmaChanBase + DmaChanStatus),
 		rd32(c->regs, DmaChanBase + DmaChanIntrEna));
 	p = seprint(p, e, "gmac config %#ux\n", rd32(c->regs, GmacConfig));
+	p = seprint(p, e, "mmc rx frames %ud octets %ud crc %ud align %ud run %ud\n",
+		rd32(c->regs, MmcBase + MmcRxFrames),
+		rd32(c->regs, MmcBase + MmcRxOctets),
+		rd32(c->regs, MmcBase + MmcRxCrc),
+		rd32(c->regs, MmcBase + MmcRxAlign),
+		rd32(c->regs, MmcBase + MmcRxRun));
+	p = seprint(p, e, "mmc rx len %ud fifo %ud wdog %ud err %ud\n",
+		rd32(c->regs, MmcBase + MmcRxLength),
+		rd32(c->regs, MmcBase + MmcRxFifoOverflow),
+		rd32(c->regs, MmcBase + MmcRxWatchdog),
+		rd32(c->regs, MmcBase + MmcRxError));
+	p = seprint(p, e, "mmc tx frames %ud octets %ud under %ud carrier %ud\n",
+		rd32(c->regs, MmcBase + MmcTxFrames),
+		rd32(c->regs, MmcBase + MmcTxOctets),
+		rd32(c->regs, MmcBase + MmcTxUnderflow),
+		rd32(c->regs, MmcBase + MmcTxCarrier));
 	p = seprint(p, e, "filter %#ux promisc=%d allmulti=%d\n",
 		rd32(c->regs, GmacPacketFilter), c->promisc, c->allmulti);
 	return p;
@@ -518,7 +555,7 @@ ethtx(Ether *edev)
 /* IRQ / polling ------------------------------------------------------------ */
 
 static void
-ethirq(Ureg*, void *arg)
+ethirq(Ureg *u, void *arg)
 {
 	Ether *edev;
 	Ctlr *c;
@@ -526,6 +563,9 @@ ethirq(Ureg*, void *arg)
 
 	edev = arg;
 	c = edev->ctlr;
+
+	if(u != nil)
+		c->irqs++;
 
 	en = rd32(c->regs, DmaChanBase + DmaChanIntrEna);
 	if(en != 0){
