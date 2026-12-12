@@ -19,12 +19,14 @@ dev
 	uart
 	sd
 	gpio	gpio
+	i2c
 
 link
 	loopbackmedium
 	ethermedium
 	etherdwqe
 	sdjh7110
+	i2cjh7110
 
 ip
 	tcp
