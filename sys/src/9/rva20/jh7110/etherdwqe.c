@@ -24,6 +24,7 @@ enum {
 	Nrxd		= 512,
 	Ntxd		= 512,
 	Txirqevery	= 64,
+	Rxirqevery	= 16,
 	Ndwqe		= 2,
 };
 
@@ -392,7 +393,9 @@ replenish(Ctlr *c)
 		r[1] = (u32int)(pa >> 32);
 		r[2] = 0;
 		coherence();
-		r[3] = Rdes3Own | Rdes3Buf1v | Rdes3Ioc;
+		r[3] = Rdes3Own | Rdes3Buf1v;
+		if((i & (Rxirqevery - 1)) == 0)
+			r[3] |= Rdes3Ioc;
 		coherence();
 		dwqecacheinval(bp->rp, Rbsz);
 		c->rxprodi = (c->rxprodi + 1) & (Nrxd - 1);
