@@ -34,6 +34,7 @@ link
 	usbxhcipci	pci usbxhci
 	ethervirtio10 virtio10mem pci
 	etherdwqe
+	sdjh7110
 #	ethersink
 	ethermedium
 	loopbackmedium
@@ -53,6 +54,7 @@ misc
 # soc modules: boards before their SoC, the first match is used
 	socvirt
 	socvf2
+	sdmmc
 #	gic
 	uarti8250
 	sdvirtio10	pci sdscsi

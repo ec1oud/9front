@@ -695,7 +695,7 @@ mmcbio(SDunit *unit, int lun, int write, void *data, long nb, uvlong bno)
 
 	buf = data;
 	len = unit->secsize;
-	if(Multiblock && (!write || !io->nomultiwrite)){
+	if(Multiblock && (write? !io->nomultiwrite: !io->nomultiread)){
 		b = bno;
 		tries = 0;
 		while(waserror())

@@ -200,6 +200,7 @@ struct SDio {
 	void	(*led)(SDio*, int);
 	int	(*cardintr)(SDio*, int);
 	char	nomultiwrite;	/* quirk for usdhc */
+	char	nomultiread;	/* multi-block reads lose the block sync */
 	void	*aux;
 };
 
