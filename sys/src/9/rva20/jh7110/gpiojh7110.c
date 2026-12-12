@@ -5,17 +5,19 @@
  * controller at 0x1702_0000 owns RGPIO0..3, of which RGPIO3 is the
  * status LED (and a boot-mode strap).  Both use the same layout: four
  * pins pack into one 32-bit word, a byte per pin, with the output
- * level in DOUT, the output enable in DOEN and the input-pad select
- * in GPI.  The pin levels themselves are one bit per pin in a
- * separate register.
+ * level in DOUT, the output enable in DOEN (active low: zero drives
+ * the pad) and the input-pad select in GPI.  The pin levels
+ * themselves are one bit per pin in a separate register.
  *
  * The device name space has room for one controller, so both are
  * presented as one: GPIO0..63 then RGPIO0..3 at 64..67.
  *
- * Pin mux and pad configuration are deliberately not touched.  The
- * firmware has already routed the pins we care about to GPIO, and
- * changing a pad that belongs to the SD or GMAC controller would be
- * worse than leaving it alone; gpiok3.c makes the same choice.
+ * Pin mux is left alone: the firmware has already routed the pins we
+ * care about to GPIO, and changing the mux of a pad that belongs to
+ * the SD or GMAC controller would be worse than leaving it alone;
+ * gpiok3.c makes the same choice.  The input path (GPI select and the
+ * pad's input buffer) is set only for pins a caller actually uses, so
+ * the named board pins are the only ones touched.
  */
 #include "u.h"
 #include "../port/lib.h"
@@ -39,12 +41,20 @@ enum {
 	/* four 8-bit fields per word, one per pin */
 	SysDoen		= 0x000/4,
 	SysDout		= 0x040/4,
+	SysGpi		= 0x080/4,
 	AonDoen		= 0x000/4,
 	AonDout		= 0x004/4,
+	AonGpi		= 0x008/4,
 
 	/* input levels, one bit per pin, 32 pins per word */
 	SysIn		= 0x118/4,
 	AonIn		= 0x02c/4,
+
+	/* per-pin pad config: input enable and schmitt trigger */
+	SysPadcfg	= 0x120/4,
+	AonPadcfg	= 0x030/4,
+	Padie		= 1<<0,
+	Padsmt		= 1<<6,
 
 	/* SYS CRG clock 112 is JH7110_SYSCLK_IOMUX_APB */
 	IomuxClk	= 112,
@@ -103,6 +113,23 @@ fieldset(u32int *b, int reg, uint pin, u32int v)
 	b[reg+o] = (b[reg+o] & ~m) | ((v & 0xff) << s);
 }
 
+/*
+ * Route the pin's pad to the GPIO input and enable the input buffer.
+ * Called only for the pins a user asks for, so pads belonging to other
+ * controllers keep the firmware's settings.
+ */
+static void
+configure(u32int *b, uint pin)
+{
+	int p, o;
+
+	p = pinno(pin);
+	fieldset(b, pin < Nsys? SysGpi: AonGpi, pin, p+2);
+	o = pin < Nsys? SysPadcfg: AonPadcfg;
+	b[o+p] = (b[o+p] & ~(Padie|Padsmt)) | Padie|Padsmt;
+	coherence();
+}
+
 static int
 level(uint pin)
 {
@@ -124,8 +151,10 @@ jh7110out(uint pin, int v)
 	if((b = base(pin)) == nil)
 		return;
 	ilock(&gpiolock);
+	configure(b, pin);
 	fieldset(b, pin < Nsys? SysDout: AonDout, pin, v? 1: 0);
-	fieldset(b, pin < Nsys? SysDoen: AonDoen, pin, 1);
+	/* DOEN is active low: 0 drives the pad, 1 leaves it an input */
+	fieldset(b, pin < Nsys? SysDoen: AonDoen, pin, 0);
 	coherence();
 	iunlock(&gpiolock);
 }
@@ -138,7 +167,8 @@ jh7110in(uint pin)
 	if((b = base(pin)) == nil)
 		return -1;
 	ilock(&gpiolock);
-	fieldset(b, pin < Nsys? SysDoen: AonDoen, pin, 0);
+	configure(b, pin);
+	fieldset(b, pin < Nsys? SysDoen: AonDoen, pin, 1);
 	coherence();
 	iunlock(&gpiolock);
 	return level(pin);
@@ -147,7 +177,16 @@ jh7110in(uint pin)
 static int
 jh7110peek(uint pin)
 {
-	return level(pin);
+	u32int *b;
+	int v;
+
+	if((b = base(pin)) == nil)
+		return -1;
+	ilock(&gpiolock);
+	configure(b, pin);
+	iunlock(&gpiolock);
+	v = level(pin);
+	return v;
 }
 
 /*
