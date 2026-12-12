@@ -86,6 +86,14 @@ enum
 	QMAX		= 64*1024-1,
 };
 
+/*
+ * Window scale advertised in SYNs.  QSCALE suits wide-area links;
+ * a low-delay LAN with a small receive ring is better off with a
+ * smaller value, which keeps the peer from overrunning the ring.
+ * Set tcpqscale=n (0..14) in plan9.ini or the kernel command line.
+ */
+static int	tcpqscale = QSCALE;
+
 /* negative return from ipoput means no route */
 static char Enoroute[] = "no route";
 
@@ -823,7 +831,7 @@ tcpmtu(Route *r, uchar *scale, int version)
 	Ipifc *ifc;
 	int mtu;
 
-	*scale = QSCALE;
+	*scale = tcpqscale;
 
 	/*
 	 * currently we do not implement path MTU discovery
@@ -3187,6 +3195,15 @@ tcpinit(Fs *fs)
 {
 	Proto *tcp;
 	Tcppriv *tpriv;
+	char *p;
+
+	if((p = getconf("tcpqscale")) != nil){
+		int n;
+
+		n = strtol(p, nil, 0);
+		if(n >= 0 && n <= 14)
+			tcpqscale = n;
+	}
 
 	tcp = smalloc(sizeof(Proto));
 	tcp->priv = tpriv = smalloc(sizeof(Tcppriv));
