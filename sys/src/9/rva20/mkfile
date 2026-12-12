@@ -19,10 +19,7 @@ CONFLIST=rva20 rva20cpuwait bvf bvfcpuwait vf2 vf2cpuwait
 objtype=riscv64
 </$objtype/mkfile
 
-loadaddr=`{if(~ $CONF vf2 vf2cpuwait) echo 0x40200000; if not echo 0x80200000}
-# hart 0 is the S7 management core and lacks an S-mode PLIC context;
-# do not make it the boot hart.
-AFLAGS=`{if(~ $CONF vf2 vf2cpuwait) echo -DHART0HOBBLED}
+loadaddr=0x80200000
 
 CFLAGS=-I. -I../rva23 $CFLAGS
 

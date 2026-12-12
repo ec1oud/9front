@@ -649,5 +649,7 @@ static SDio iosd = {
 void
 sdjh7110link(void)
 {
+	if(!dtbsocmatch("starfive,jh7110"))
+		return;
 	addmmcio(&iosd);
 }
