@@ -33,6 +33,7 @@ dev
 link
 	usbxhcipci	pci usbxhci
 	ethervirtio10 virtio10mem pci
+	etherdwqe
 #	ethersink
 	ethermedium
 	loopbackmedium
