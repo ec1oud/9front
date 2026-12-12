@@ -86,6 +86,8 @@ enum
 	QMAX		= 64*1024-1,
 };
 
+static int tcpscale = QSCALE;	/* *tcpscale= in plan9.ini */
+
 /* negative return from ipoput means no route */
 static char Enoroute[] = "no route";
 
@@ -823,7 +825,7 @@ tcpmtu(Route *r, uchar *scale, int version)
 	Ipifc *ifc;
 	int mtu;
 
-	*scale = QSCALE;
+	*scale = tcpscale;
 
 	/*
 	 * currently we do not implement path MTU discovery
@@ -3187,6 +3189,11 @@ tcpinit(Fs *fs)
 {
 	Proto *tcp;
 	Tcppriv *tpriv;
+	char *p;
+	int n;
+
+	if((p = getconf("*tcpscale")) != nil && (n = atoi(p)) > 0 && n <= 14)
+		tcpscale = n;
 
 	tcp = smalloc(sizeof(Proto));
 	tcp->priv = tpriv = smalloc(sizeof(Tcppriv));
