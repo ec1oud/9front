@@ -1,0 +1,398 @@
+/*
+ * SpacemiT K1 PCIe root complex (Synopsys DesignWare PCIe core).
+ *
+ * The SoC has three DWC PCIe ports.  On the BPI-F3, Port B (two
+ * lanes, controller at 0xca40_0000) drives the M.2 M-key slot and
+ * Port C (one lane, 0xca80_0000) the mini-PCIe slot; Port A shares
+ * its PHY with USB3 and is not used for PCIe here.  The PCIe-only
+ * ports have no receiver calibration of their own, so they borrow
+ * the combo PHY's termination codes: bring the combo PHY up once,
+ * read its calibration word and program it into each port's
+ * per-lane PLL before starting link training.
+ *
+ * The controller is a standard DWC core: the DBI window holds its
+ * own config space and the port-logic registers, an unrolled iATU
+ * translates addresses, and a small local window ("config") is
+ * mapped by the iATU to a bus/device/function before each config
+ * access.  The wrapper registers in the phy_ahb window report link
+ * state.  Register bases are the SoC integration addresses from the
+ * K1 manual; only the K1 reaches this file.
+ *
+ * This brings the ports up and checks the link; the generic PCI
+ * glue and the NVMe driver come later.
+ */
+#include "u.h"
+#include "../port/lib.h"
+#include "mem.h"
+#include "dat.h"
+#include "fns.h"
+#include "../port/pci.h"
+#include "k1fns.h"
+
+enum {
+	/* the per-port APMU control block (word offsets) */
+	DevCmd		= 0x000/4,
+	CtrlLogic	= 0x004/4,
+
+	/* DevCmd bits */
+	LtssmEn		= 1<<6,
+	AuxPwrDet	= 1<<9,
+	RcPerst		= 1<<12,
+	HoldPhyRst	= 1u<<30,
+	DeviceRc	= 1u<<31,
+
+	/* CtrlLogic bits */
+	SoftReset	= 1<<0,
+	IgnorePerstn	= 1<<2,
+
+	/* shared APMU combo-PHY control */
+	Conf0Hold	= 1u<<30,
+	Conf0Combo	= 0x4000003f,
+
+	/* phy_ahb wrapper (word offsets) */
+	AhbLinkSts	= 0x004/4,
+	AhbLinkSmlh	= 1<<1,
+	AhbLinkRdlh	= 1<<12,
+
+	/* DWC DBI port logic */
+	MiscControl1	= 0x8bc/4,
+	DbiRwEn		= 1<<0,
+	LinkWidthSpeed	= 0x80c/4,
+	LinkSpeedChange	= 1<<17,
+
+	/* iATU outbound region 0, unrolled (word offsets) */
+	AtuCtrl1	= 0x000/4,
+	AtuCtrl2	= 0x004/4,
+	AtuLowerBase	= 0x008/4,
+	AtuUpperBase	= 0x00c/4,
+	AtuLimit	= 0x010/4,
+	AtuLowerTarget	= 0x014/4,
+	AtuUpperTarget	= 0x018/4,
+	AtuUpperLimit	= 0x020/4,
+	AtuEnable	= 1u<<31,
+	AtuTypeCfg0	= 0x4,
+
+	/* PHY registers; lane1 is 0x400 bytes above lane0 */
+	PhyLane1	= 0x400/4,
+	PhyClkCfg	= 0x02,		/* PU_ADDR_CLK_CFG; bit0 = PLL lock */
+	PhyForceRcv	= 0x06,
+	PhyRcCal2	= 0x08,
+	PhyPll1		= 0x12,
+	PhyPll5		= 0x13,
+	PhyPll9		= 0x14,
+	PhyRx4		= 0x15,
+	PhyRefclk	= 0x17,
+	PhyTx1		= 0x19,
+	PhyRcal		= 0x21,
+	PhyRtermDone	= 1<<10,
+	PhyPllLock	= 1<<0,
+
+	ConfigSize	= 0x2000,
+	RcalWait	= 5000,		/* * 10us */
+	PllWait		= 5000,		/* * 10us */
+	LinkWait	= 500,		/* * 10ms */
+};
+
+typedef struct Pcieport Pcieport;
+struct Pcieport {
+	char	*name;
+	uvlong	dbi, atu, config;
+	uvlong	apmu, conf0, ahb, phy, phy0;
+	uint	nlanes;
+	u32int	*dbi_r, *atu_r, *conf_r;
+	u32int	*apmu_r, *conf0_r, *ahb_r, *phy_r, *phy0_r;
+};
+
+static Pcieport ports[] = {
+	{
+		"pcieb",
+		0xca400000, 0xca700000, 0x9f000000,
+		0xd4282bd4, 0xd4282bcc, 0xc0c20000, 0xc0c10000, 0xc0b10000,
+		2,
+	},
+	{
+		"pciec",
+		0xca800000, 0xcab00000, 0xb7000000,
+		0xd4282bdc, 0xd4282bcc, 0xc0d20000, 0xc0d10000, 0xc0b10000,
+		1,
+	},
+};
+
+static int combo_done;
+
+/*
+ * Bring the combo PHY up far enough for its receiver-termination
+ * calibration to run; the result stays in its rcal word.
+ */
+static void
+portarterm(Pcieport *p)
+{
+	u32int *c, *y;
+	int i;
+
+	c = p->conf0_r;
+	y = p->phy0_r;
+
+	c[0] = Conf0Combo;		/* clocks on, then release the hold */
+	coherence();
+	c[0] &= ~Conf0Hold;
+	coherence();
+
+	/* 100MHz reference, driver mode, reference output enabled */
+	y[PhyRefclk] |= 1<<10;
+	y[PhyRefclk] &= ~(3<<8);
+	y[PhyRefclk] |= 1<<8;
+	y[PhyPll1] &= ~0xf000;
+	y[PhyPll1] |= 0x2000;
+	y[PhyPll5] |= 1<<4;
+	y[PhyPll1] &= 0xfff0ffff;		/* no spread spectrum */
+	y[PhyClkCfg] = 0x00000b78;
+	y[PhyForceRcv] = 0x00000400;
+	coherence();
+
+	for(i = 0; i < RcalWait; i++){
+		if(y[PhyRcal] & PhyRtermDone)
+			return;
+		microdelay(10);
+	}
+	print("pciek1x: combo PHY rterm timed out\n");
+}
+
+/* Program the calibration codes into each lane's PLL. */
+static void
+rtermforce(Pcieport *p, u32int rcal)
+{
+	u32int *y;
+	uint i;
+
+	y = p->phy_r;
+	for(i = 0; i < p->nlanes; i++){
+		y[PhyPll9 + i*PhyLane1] = (y[PhyPll9 + i*PhyLane1] & ~(0xf<<8))
+			| ((rcal & 0xf) << 8);
+		y[PhyRx4 + i*PhyLane1] &= ~(1<<5);
+		y[PhyTx1 + i*PhyLane1] = (y[PhyTx1 + i*PhyLane1] & ~(0xf<<12))
+			| (((rcal>>4) & 0xf) << 12);
+		y[PhyTx1 + i*PhyLane1] |= 1<<25;
+	}
+	y[PhyRcCal2] &= ~(0x7<<29);
+	y[PhyRcCal2] |= 0x3<<29;
+	for(i = 0; i < p->nlanes; i++){
+		y[PhyRcCal2 + i*PhyLane1] &= ~(1<<22);
+		y[PhyRcCal2 + i*PhyLane1] |= 1<<22;
+	}
+	coherence();
+}
+
+/* Clock the port, release its reset and start its PLL. */
+static void
+initphy(Pcieport *p)
+{
+	u32int *y;
+	uint i;
+
+	p->apmu_r[DevCmd] &= ~0x7f;		/* ltssm and clocks off */
+	coherence();
+	p->apmu_r[CtrlLogic] |= SoftReset;
+	coherence();
+	delay(2);
+	p->apmu_r[CtrlLogic] &= ~SoftReset;
+	coherence();
+	p->apmu_r[DevCmd] |= 0x3f;		/* clocks on */
+	coherence();
+
+	rtermforce(p, p->phy0_r[PhyRcal]);
+	p->apmu_r[DevCmd] &= ~HoldPhyRst;
+	coherence();
+
+	y = p->phy_r;
+	for(i = 0; i < 2; i++){			/* both lane slots */
+		y[PhyRefclk + i*PhyLane1] |= 1<<10;
+		y[PhyRefclk + i*PhyLane1] &= ~(3<<8);
+		y[PhyRefclk + i*PhyLane1] |= 1<<8;
+	}
+	y[PhyPll1] &= ~0xf000;
+	y[PhyPll1] |= 0x2000;
+	y[PhyPll5] |= 1<<4;
+	y[PhyPll1] &= 0xfff0ffff;		/* no spread spectrum */
+	y[PhyClkCfg] = 0x00000b78;
+	y[PhyClkCfg + PhyLane1] = 0x00000b78;
+	y[PhyForceRcv] = 0x00000400;
+	coherence();
+
+	for(i = 0; i < PllWait; i++){
+		if(y[PhyClkCfg] & PhyPllLock)
+			return;
+		microdelay(10);
+	}
+	print("pciek1x: %s PLL did not lock\n", p->name);
+}
+
+/*
+ * Configure the root port to forward config requests to bus 1 and
+ * present a PCI-PCI bridge.
+ */
+static void
+rcsetup(Pcieport *p)
+{
+	u32int *d, v;
+
+	d = p->dbi_r;
+	d[MiscControl1] |= DbiRwEn;		/* allow read-only writes */
+	coherence();
+
+	d[PciVID/4] = 0x0001201f;		/* vendor 0x201f, device 0x0001 */
+	d[PciBAR0/4] = 0x00000004;
+	d[PciBAR1/4] = 0x00000000;
+
+	v = d[PciINTL/4];
+	d[PciINTL/4] = (v & 0xffff00ff) | 0x100;	/* interrupt pin INTA */
+
+	v = d[PciPBN/4];
+	d[PciPBN/4] = (v & 0xff000000) | 0x00ff0100;	/* bus 0/1/255 */
+
+	v = d[PciPCR/4];
+	d[PciPCR/4] = (v & 0xffff0000) | 0x107;	/* io|mem|master|serr */
+
+	v = d[PciRID/4];
+	d[PciRID/4] = (v & 0xffff) | 0x0604<<16;	/* PCI-PCI bridge */
+
+	v = d[LinkWidthSpeed];
+	d[LinkWidthSpeed] = v | LinkSpeedChange;
+	coherence();
+
+	d[PciBAR0/4] = 0;
+	coherence();
+
+	d[MiscControl1] &= ~DbiRwEn;
+	coherence();
+}
+
+/*
+ * Read a config word.  The root port's own space is in DBI; a device
+ * behind it needs an iATU window pointing at that bus, device and
+ * function, after which the local config window serves the register.
+ */
+static u32int
+cfgread(Pcieport *p, int bus, int dev, int fn, int reg)
+{
+	u32int target;
+	ulong hip;
+	int i;
+
+	if(bus == 0)
+		return p->dbi_r[reg/4];
+
+	target = (u32int)bus<<24 | (u32int)dev<<19 | (u32int)fn<<16;
+	hip = p->config + ConfigSize - 1;
+	p->atu_r[AtuLowerBase] = p->config;
+	p->atu_r[AtuUpperBase] = 0;
+	p->atu_r[AtuLimit] = hip;
+	p->atu_r[AtuUpperLimit] = 0;
+	p->atu_r[AtuLowerTarget] = target;
+	p->atu_r[AtuUpperTarget] = 0;
+	coherence();
+	p->atu_r[AtuCtrl1] = AtuTypeCfg0;
+	p->atu_r[AtuCtrl2] = AtuEnable;
+	coherence();
+
+	for(i = 0; i < 100; i++){
+		if(p->atu_r[AtuCtrl2] & AtuEnable)
+			break;
+		delay(1);
+	}
+	if(i == 100)
+		print("pciek1x: %s config iATU did not enable\n", p->name);
+	return p->conf_r[reg/4];
+}
+
+static int
+portmap(Pcieport *p)
+{
+	p->dbi_r = vmap(p->dbi, 0x1000);
+	p->atu_r = vmap(p->atu, 0x1000);
+	p->conf_r = vmap(p->config, ConfigSize);
+	p->apmu_r = vmap(p->apmu, 0x10);
+	p->conf0_r = vmap(p->conf0, 0x10);
+	p->ahb_r = vmap(p->ahb, 0x1000);
+	p->phy_r = vmap(p->phy, 0x1000);
+	p->phy0_r = vmap(p->phy0, 0x1000);
+	if(p->dbi_r == nil || p->atu_r == nil || p->conf_r == nil
+	|| p->apmu_r == nil || p->conf0_r == nil || p->ahb_r == nil
+	|| p->phy_r == nil || p->phy0_r == nil){
+		print("pciek1x: %s cannot map registers\n", p->name);
+		return -1;
+	}
+	return 0;
+}
+
+static void
+bringup(Pcieport *p)
+{
+	u32int v;
+	int i;
+
+	/* hold the PHY in reset, then release the port's clock gate */
+	p->apmu_r[DevCmd] |= HoldPhyRst;
+	coherence();
+	p->apmu_r[DevCmd] = (p->apmu_r[DevCmd] & ~(1<<8)) | 0x38;
+	coherence();
+
+	if(!combo_done){
+		portarterm(p);
+		combo_done = 1;
+	}
+	p->conf0_r[0] &= ~Conf0Combo;		/* combo PHY off again */
+	coherence();
+
+	initphy(p);
+
+	/* root complex, Vaux present, drive PERST# ourselves */
+	p->apmu_r[DevCmd] |= DeviceRc | AuxPwrDet;
+	p->apmu_r[CtrlLogic] |= IgnorePerstn;
+	coherence();
+
+	p->apmu_r[DevCmd] |= RcPerst;		/* assert PERST# */
+	coherence();
+	delay(100);
+	p->apmu_r[DevCmd] &= ~RcPerst;		/* and release it */
+	coherence();
+
+	/* start link training */
+	p->apmu_r[DevCmd] |= LtssmEn;
+	p->apmu_r[DevCmd] &= ~HoldPhyRst;
+	coherence();
+
+	for(i = 0; i < LinkWait; i++){
+		v = p->ahb_r[AhbLinkSts];
+		if((v & (AhbLinkSmlh|AhbLinkRdlh)) == (AhbLinkSmlh|AhbLinkRdlh))
+			break;
+		delay(10);
+	}
+	if(i == LinkWait){
+		print("pciek1x: %s link down\n", p->name);
+		return;
+	}
+	print("pciek1x: %s link up\n", p->name);
+
+	rcsetup(p);
+
+	v = cfgread(p, 0, 0, 0, PciVID);
+	print("pciek1x: %s root %#ux:%#ux\n", p->name, v & 0xffff, v>>16);
+	v = cfgread(p, 1, 0, 0, PciVID);
+	print("pciek1x: %s dev1 %#ux:%#ux class %#ux\n", p->name,
+		v & 0xffff, v>>16, cfgread(p, 1, 0, 0, PciCCRb)>>24);
+}
+
+void
+pciek1xinit(void)
+{
+	Pcieport *p;
+
+	if(!dtbsocmatch("spacemit,k1"))
+		return;
+	for(p = ports; p < ports+nelem(ports); p++){
+		if(portmap(p) < 0)
+			continue;
+		bringup(p);
+	}
+}

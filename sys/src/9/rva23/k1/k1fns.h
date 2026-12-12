@@ -16,3 +16,6 @@ extern ulong k1mfpr(uint);
 
 /* dpu */
 extern void dpuinit(void);
+
+/* pciek1x */
+extern void pciek1xinit(void);
