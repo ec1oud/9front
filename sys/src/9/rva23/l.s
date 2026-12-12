@@ -11,6 +11,10 @@
 #define SATP_SV39	(8ULL<<60)
 #define MAKE_SATP(x)	(SATP_SV39|((x)>>12))
 
+/* Some SoCs do not offer every low hart id as an application hart
+ * (the VF2's hart 0 is the S7 management core); _start asks SBI
+ * whether this is such a SoC, and soc.hobbled covers the secondaries. */
+
 /*
 	MOV	$_start(SB), R12
 	MOV $0, R16
@@ -73,15 +77,27 @@ TEXT	_start(SB), 1, $-4
 	WORD $0			/* res3 */
 
 	/*
-	 * cpu0 is the lowest hart that SBI will start.  The hart SBI
-	 * booted starts each lower hart here in turn; once one starts,
-	 * it stops without touching memory, since both would run on
-	 * the boot stack below.  If none will, it is cpu0 itself.
-	 * SBI preserves all but a0 and a1.
+	 * cpu0 is the lowest non-hobbled hart that SBI will start.  The
+	 * hart SBI booted starts each lower usable hart here in turn;
+	 * once one starts, it stops without touching memory, since both
+	 * would run on the boot stack below.  If none will, it is cpu0
+	 * itself.  The JH7110's hart 0 is the S7 management core with no
+	 * S-mode interrupt context, so start at hart 1 there; the SBI
+	 * base extension's mimpid tells us which SoC this is.  SBI
+	 * preserves all but a0 and a1 (R10/R11), so the saved hartid and
+	 * DTB in R13/R12 survive the call.
 	 */
 	MOV	R10, R13		/* hartid */
 	MOV	R11, R12		/* the DTB, a1 of the hart started */
+	MOV	$0x10, R17		/* SBI_EXT_BASE */
+	MOV	$6, R16			/* get_mimpid */
+	MOV	$0, R10
+	ECALL
 	MOV	$0, R14
+	MOV	$0x4210427, R15		/* StarFive JH7110 */
+	BNE	R11, R15, _harts
+	MOV	$1, R14
+_harts:
 _tryhart:
 	BEQ	R14, R13, _boot1
 	MOV	R14, R10

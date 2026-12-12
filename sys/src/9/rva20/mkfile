@@ -7,11 +7,14 @@ CONFLIST=rva20 rva20cpuwait bvf bvfcpuwait
 # only), DMA memory (uncache.c, none) and page table bits (mem.h).
 # SoC modules for such harts live here as rva23's live there (see
 # mkmodules).  Configurations:
-#	rva20	QEMU virt with Sstc, Zicbom and Svpbmt off
+#	rva20	QEMU virt with Sstc, Zicbom and Svpbmt off; also builds
+#		the JH7110 drivers for the StarFive VisionFive 2 (jh7110/)
 #	bvf	BeagleV-Fire (Microchip PolarFire SoC, mpfs/)
 # loadaddr is the link address; the kernel runs in place wherever it
 # is loaded (see ../rva23/mkfile): 0x80200000 for QEMU's OpenSBI and
-# for the HSS and u-boot's booti on the PolarFire.
+# for the HSS and u-boot's booti on the PolarFire; the VisionFive 2's
+# DRAM starts at 0x40000000 and u-boot's booti relocates the image to
+# ram_base + the header's 2MB text_offset.
 loadaddr=0x80200000
 
 objtype=riscv64
@@ -148,6 +151,9 @@ init9.$O:	../rva23/init9.s
 
 <mkmodules
 <../rva23/mkmodules
+
+socvf2.$O: ../rva20/jh7110/socvf2.c
+	$CC $CFLAGS -I. ../rva20/jh7110/socvf2.c
 <../boot/bootmkfile
 <../port/portmkfile
 <|../port/mkbootrules $CONF

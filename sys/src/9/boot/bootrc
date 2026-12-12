@@ -181,6 +181,16 @@ if(test -x /bin/aux/kbdfs){
 	a=$console(1)
 	if(! ~ $#a 0)
 		a=/dev/eia^$a
+	# an unaliased console may not be eia0/eiaN as the firmware
+	# named it; find the first UART data file if console is wrong
+	if(~ $#a 0 || ! test -e $a){
+		for(i in /dev/eia*){
+			if(~ $i *ctl *status)
+				continue
+			a=$i
+			break
+		}
+	}
 	aux/kbdfs -q -s cons $a
 
 	if(! ~$#kbmap 0){

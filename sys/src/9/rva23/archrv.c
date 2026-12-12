@@ -9,6 +9,8 @@
 #include "riscv64.h"
 #include "cpucap.h"
 
+extern Socmod* knownsoc[];
+
 #define EXT(let) (1LL << ((let) - 'A'))
 #define EXTIMA	(EXT('I') | EXT('M') | EXT('A'))
 #define EXTFD	(EXT('F') | EXT('D'))
@@ -127,6 +129,7 @@ ourcpu(void)
 void
 socidentify(void)
 {
+	Socmod **p;
 	vlong v, a, i;
 
 	v = sbigetmvendorid();
@@ -135,6 +138,21 @@ socidentify(void)
 	soc.vendor = (u32int)(v < 0? 0: v);
 	soc.arch   = (u32int)(a < 0? 0: a);
 	soc.impl   = (u32int)(i < 0? 0: i);
+
+	/*
+	 * Pick the SoC module now, before any device reset, so a board
+	 * can set soc.hobbled (used by mpinit) and other bring-up flags
+	 * that the first chandevreset() must see.  archinit later makes
+	 * the same choice again and runs the module's init hook.
+	 */
+	for(p = knownsoc; *p != nil; p++)
+		if(dtbsocmatch((*p)->compat)
+		&& ((*p)->model == nil || dtbmodelmatch((*p)->model))){
+			socmod = *p;
+			if(socmod->early != nil)
+				socmod->early();
+			break;
+		}
 
 	print("socidentify: vendor %#ullx arch %#ullx impl %#ullx plic %#p aplic %#p imsic %#p\n",
 		soc.vendor, soc.arch, soc.impl, soc.plic, soc.aplic, soc.imsic);

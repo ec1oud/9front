@@ -464,6 +464,7 @@ struct Socmod {
 	void	(*reset)(void);		/* return to fall back on SBI */
 	void	(*poweroff)(void);
 	char	*model;		/* boards that share a compatible */
+	void	(*early)(void);	/* from socidentify, before device resets */
 };
 
 extern Socmod *socmod;

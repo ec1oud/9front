@@ -51,6 +51,7 @@ ip
 misc
 # soc modules: boards before their SoC, the first match is used
 	socvirt
+	socvf2
 #	gic
 	uarti8250
 	sdvirtio10	pci sdscsi
