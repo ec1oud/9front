@@ -35,6 +35,7 @@ link
 	ethervirtio10 virtio10mem pci
 	etherdwqe
 	sdjh7110
+	gpiojh7110
 	i2cjh7110
 #	ethersink
 	ethermedium
@@ -56,7 +57,6 @@ misc
 	socvirt
 	socvf2
 	sdmmc
-	gpiojh7110
 #	gic
 	uarti8250
 	sdvirtio10	pci sdscsi

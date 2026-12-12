@@ -267,3 +267,9 @@ gpiojh7110init(void)
 	gpionames(vf2pins, nelem(vf2pins));
 	print("gpiojh7110: %d pins\n", Npin);
 }
+
+void
+gpiojh7110link(void)
+{
+	gpiojh7110init();
+}

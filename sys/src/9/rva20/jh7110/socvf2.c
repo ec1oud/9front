@@ -93,8 +93,6 @@ enum {
 
 int vf2gmacrmii;	/* GMAC1 is RMII on the v1.2a board */
 
-extern void gpiojh7110init(void);
-
 static void
 vf2early(void)
 {
@@ -120,8 +118,6 @@ vf2crginit(void)
 	if(done)
 		return;
 	done = 1;
-
-	gpiojh7110init();
 
 	stg = vmap(Stgcrg, Crgsize);
 	sys = vmap(Syscrg, Crgsize);
