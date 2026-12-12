@@ -36,6 +36,7 @@ link
 	etherdwqe
 	sdjh7110
 	gpiojh7110
+	i2cjh7110
 #	ethersink
 	ethermedium
 	loopbackmedium
