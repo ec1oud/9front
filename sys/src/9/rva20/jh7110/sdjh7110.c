@@ -154,6 +154,8 @@ struct Ctlr {
 	u32int	verid;
 	int	fifo;		/* FIFO register index */
 	int	fifodepth;
+	int	width;		/* bus width in bits */
+	ulong	speed;		/* current clock in Hz */
 	int	cardpresent;
 	int	datapending;	/* data command issued, transfer not finished */
 	int	pendclk;	/* clock change deferred until the transfer ends */
@@ -221,6 +223,7 @@ sdhclk(Ctlr *c, ulong speed)
 	}
 	if(speed > c->bus_hz)
 		speed = c->bus_hz;
+	c->speed = speed;
 	div = c->bus_hz / speed;
 	if(c->bus_hz % speed != 0 && c->bus_hz > speed)
 		div++;
@@ -237,22 +240,17 @@ sdhclk(Ctlr *c, ulong speed)
 	sdhupdclk(c);
 }
 
-static int
-sdhinit(SDio *io)
+/*
+ * Reset the controller after an error.  Clearing HAL is not enough:
+ * HLE leaves the controller locked, so reset it and put back the
+ * clock and bus width that sdmmc negotiated.  The card itself keeps
+ * its state; sdmmc retries the command that failed.
+ */
+static void
+sdhreset(Ctlr *c)
 {
-	Ctlr *c;
-	int i;
+	u32int i;
 
-	c = io->aux;
-	vf2sdclk();
-
-	c->regs = (u32int*)vmap(c->base, 0x10000);
-	if(c->regs == nil){
-		print("sdjh7110: vmap(%#llux) failed\n", c->base);
-		return -1;
-	}
-
-	wr32(c, Pwren, 0);
 	wr32(c, Clkena, 0);
 	wr32(c, Clksrc, 0);
 	wr32(c, Ctrl, CtrlReset);
@@ -267,20 +265,49 @@ sdhinit(SDio *io)
 			break;
 		microdelay(100);
 	}
-
 	wr32(c, Pwren, 1);
 	wr32(c, Tmout, 0xffffffff);
-	wr32(c, Ctype, Ctype1bit);
+	switch(c->width){
+	case 4:
+		wr32(c, Ctype, Ctype4bit);
+		break;
+	case 8:
+		wr32(c, Ctype, Ctype8bit);
+		break;
+	default:
+		wr32(c, Ctype, Ctype1bit);
+		break;
+	}
 	wr32(c, Intmask, 0);
 	wr32(c, Rintsts, Allintclr);
+	wr32(c, Fifoth, Setfifoth(Msize, c->fifodepth/2 - 1,
+		c->fifodepth/2));
+	c->datapending = 0;
+	c->pendclk = 0;
+	sdhclk(c, c->speed ? c->speed : 400000);
+}
+
+static int
+sdhinit(SDio *io)
+{
+	Ctlr *c;
+
+	c = io->aux;
+	vf2sdclk();
+
+	c->regs = (u32int*)vmap(c->base, 0x10000);
+	if(c->regs == nil){
+		print("sdjh7110: vmap(%#llux) failed\n", c->base);
+		return -1;
+	}
+
+	c->width = 1;
+	c->speed = 400000;
+	sdhreset(c);
 
 	c->verid = rd32(c, Verid);
 	/* 2.40a and later moved the FIFO to 0x200 */
 	c->fifo = ((c->verid & 0xffff) < 0x240a ? 0x100 : 0x200) / 4;
-	wr32(c, Fifoth, Setfifoth(Msize, c->fifodepth/2 - 1,
-		c->fifodepth/2));
-
-	sdhclk(c, 400000);
 	c->cardpresent = 1;
 
 	print("sdjh7110: ver %#ux hcon %#ux fifo @%#ux base %#llux irq %d\n",
@@ -398,7 +425,7 @@ sdhcmd(SDio *io, SDiocmd *cmd, u32int arg, u32int *resp)
 			cmd->index, arg, i, rd32(c, Status));
 		c->datapending = 0;
 		c->nerr++;
-		sdhfifoabort(c);
+		sdhreset(c);
 		error(Eio);
 	}
 	wr32(c, Rintsts, i & ~(IntRxdr|IntTxdr|IntDataover));
@@ -564,7 +591,7 @@ ioerr:
 		write? "write": "read", intr, rd32(c, Status), orig-len, orig);
 	c->datapending = 0;
 	c->nerr++;
-	sdhfifoabort(c);
+	sdhreset(c);
 	error(Eio);
 
 timeout:
@@ -572,7 +599,7 @@ timeout:
 		write? "write": "read", rd32(c, Rintsts), rd32(c, Status),
 		orig-len, orig);
 	c->datapending = 0;
-	sdhfifoabort(c);
+	sdhreset(c);
 	error(Eio);
 }
 
@@ -582,6 +609,7 @@ sdhbus(SDio *io, int width, int speed)
 	Ctlr *c;
 
 	c = io->aux;
+	c->width = width;
 	switch(width){
 	case 1:
 		wr32(c, Ctype, Ctype1bit);
