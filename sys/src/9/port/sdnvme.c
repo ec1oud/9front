@@ -22,6 +22,7 @@ struct WS
 	Rendez	*sleep;
 	WS	**link;
 	SQ	*queue;
+	void	*prp;		/* PRP list for large transfers */
 };
 
 struct CQ
@@ -62,6 +63,7 @@ struct Ctlr
 
 	u32int	mps;		/* mps = 1<<mpsshift */
 	u32int	mpsshift;
+	u32int	maxxfer;	/* largest transfer in one command */
 	u32int	dstrd;
 
 	u32int	nsq;
@@ -70,6 +72,10 @@ struct Ctlr
 	SQ	sq[1+MAXMACH];
 
 	Ctlr	*next;
+};
+
+enum {
+	Maxxfer		= 1<<20,	/* cap on one command's transfer */
 };
 
 /* controller registers */
@@ -95,8 +101,8 @@ enum {
 static u32int*
 qcmd(WS *ws, Ctlr *ctlr, int adm, u32int opc, u32int nsid, void *data, ulong len)
 {
-	u32int cid, *e;
-	u64int pa;
+	u32int cid, *e, i, npages, off, first;
+	u64int pa, q, *pl;
 	SQ *sq;
 
 	if(!adm){
@@ -136,17 +142,36 @@ qcmd(WS *ws, Ctlr *ctlr, int adm, u32int opc, u32int nsid, void *data, ulong len
 		pa = PCIWADDR(data);
 		e[6] = pa;
 		e[7] = pa>>32;
-		if(len > ctlr->mps - (pa & ctlr->mps-1))
-			pa += ctlr->mps - (pa & ctlr->mps-1);
-		else
-			pa = 0;
+		off = pa & (ctlr->mps - 1);
+		if(len <= ctlr->mps - off)
+			q = 0;
+		else if(len <= 2*ctlr->mps - off)
+			q = PCIWADDR((uchar*)data + (ctlr->mps - off));
+		else {
+			/*
+			 * More than two pages: PRP2 must point at a
+			 * PRP list.  One list page has mps/8 entries,
+			 * enough for the largest transfer we allow.
+			 */
+			if(ws->prp == nil)
+				panic("sdnvme: no prp list");
+			first = ctlr->mps - off;
+			npages = (len - first + ctlr->mps - 1) / ctlr->mps;
+			if(npages > ctlr->mps/sizeof(u64int))
+				panic("sdnvme: prp list overflow");
+			pl = ws->prp;
+			for(i = 0; i < npages; i++)
+				pl[i] = PCIWADDR((uchar*)data + first + i*ctlr->mps);
+			dmaflush(1, pl, npages*sizeof(u64int));
+			q = PCIWADDR(pl);
+		}
 	} else {
 		e[6] = 0;
 		e[7] = 0;
-		pa = 0;
+		q = 0;
 	}
-	e[8] = pa;
-	e[9] = pa>>32;
+	e[8] = q;
+	e[9] = q>>32;
 	return e;
 }
 
@@ -243,7 +268,8 @@ checkstatus(u32int status, char *info)
 static long
 nvmebio(SDunit *u, int lun, int write, void *a, long count, uvlong lba)
 {
-	u32int nsid, s, n, m, *e;
+	u32int nsid, s, n, m, off, st, *e;
+	u64int pa;
 	Ctlr *ctlr;
 	uchar *p;
 	WS ws;
@@ -254,10 +280,24 @@ nvmebio(SDunit *u, int lun, int write, void *a, long count, uvlong lba)
 	nsid = ctlr->nsid[u->subno];
 	s = u->secsize;
 	p = a;
+	ws.prp = nil;
+	m = ctlr->maxxfer / s;
+	if(m == 0)
+		m = 1;
 	while(count > 0){
-		m = (2*ctlr->mps - ((uintptr)p & ctlr->mps-1)) / s;
 		if((n = count) > m)
 			n = m;
+		/*
+		 * A transfer spanning more than two pages needs a
+		 * PRP list.  Allocate it only for those, and free it
+		 * as soon as the command completes.
+		 */
+		pa = PCIWADDR(p);
+		off = pa & (ctlr->mps - 1);
+		if(n*s > 2*ctlr->mps - off){
+			if((ws.prp = mallocalign(ctlr->mps, ctlr->mps, 0, 0)) == nil)
+				error(Enomem);
+		}
 		e = qcmd(&ws, ctlr, 0, write ? 0x01 : 0x02, nsid, p, n*s);
 		e[10] = lba;
 		e[11] = lba>>32;
@@ -265,7 +305,12 @@ nvmebio(SDunit *u, int lun, int write, void *a, long count, uvlong lba)
 		e[13] = (count>n)<<6;	/* sequential request */
 		e[14] = 0;
 		e[15] = 0;
-		checkstatus(wcmd(&ws, e), write ? "write" : "read");
+		st = wcmd(&ws, e);
+		if(ws.prp != nil){
+			free(ws.prp);
+			ws.prp = nil;
+		}
+		checkstatus(st, write ? "write" : "read");
 		p += n*s;
 		count -= n;
 		lba += n;
@@ -313,6 +358,7 @@ readsmart(SDunit *u, Chan *, void *a, long n, vlong off)
 	u32int nsid, *q;
 	WS ws;
 
+	ws.prp = nil;
 	buf = smalloc(READSTR);
 	if(waserror()){
 		free(buf);
@@ -404,6 +450,7 @@ nvmeonline(SDunit *u)
 	Ctlr *ctlr;
 	WS ws;
 
+	ws.prp = nil;
 	if(u->sectors != 0)
 		return 1;
 
@@ -486,6 +533,7 @@ setupqueues(Ctlr *ctlr)
 	WS ws;
 	int i;
 
+	ws.prp = nil;
 	mqes = 1 + (ctlr->cap & 0xFFFF);
 	if(mqes < 2)
 		mqes = 2;
@@ -545,9 +593,10 @@ setupqueues(Ctlr *ctlr)
 static void
 identify(Ctlr *ctlr)
 {
-	u32int *e;
+	u32int *e, mdts;
 	WS ws;
-	
+
+	ws.prp = nil;
 	if(ctlr->ident == nil)
 		if((ctlr->ident = mallocalign(0x1000, ctlr->mps, 0, 0)) == nil)
 			error(Enomem);
@@ -570,6 +619,17 @@ identify(Ctlr *ctlr)
 	ctlr->nnsid = 0;
 	while(ctlr->nnsid < 1024 && ctlr->nsid[ctlr->nnsid] != 0)
 		ctlr->nnsid++;
+
+	/* honor the controller's maximum data transfer size */
+	mdts = ((uchar*)ctlr->ident)[77];
+	if(mdts == 0 || mdts > 12)
+		ctlr->maxxfer = Maxxfer;
+	else if((1U<<mdts)*ctlr->mps > Maxxfer)
+		ctlr->maxxfer = Maxxfer;
+	else
+		ctlr->maxxfer = (1U<<mdts)*ctlr->mps;
+	if(ctlr->maxxfer > (ctlr->mps/sizeof(u64int))*ctlr->mps)
+		ctlr->maxxfer = (ctlr->mps/sizeof(u64int))*ctlr->mps;
 }
 
 static int
@@ -682,7 +742,7 @@ nvmeenable(SDev *sd)
 Ready:
 	identify(ctlr);
 	setupqueues(ctlr);
-	print("%s: using %d submit queues\n", name, ctlr->nsq);
+	print("%s: %d submit queues, mps %d maxxfer %d\n", name, ctlr->nsq, ctlr->mps, ctlr->maxxfer);
 	poperror();
 
 	return 1;
@@ -741,6 +801,7 @@ nvmepnpctlrs(void)
 		}
 		ctlr->mpsshift = i+12;
 		ctlr->mps = 1 << ctlr->mpsshift;
+		ctlr->maxxfer = 2*ctlr->mps;
 
 		if(h == nil)
 			h = ctlr;
