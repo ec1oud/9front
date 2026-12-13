@@ -96,6 +96,13 @@ struct SDifc {
 	char*	(*rtopctl)(SDev*, char*, char*);
 	int	(*wtopctl)(SDev*, Cmdbuf*);
 	int	(*ataio)(SDreq*);
+	/*
+	 * Optional DMA from an array of page physical addresses, so a
+	 * user buffer need not be bounced through kernel memory.  pa[0]
+	 * is the page containing the first byte and off is that byte's
+	 * offset within it; count bytes follow across pa[0..].
+	 */
+	long	(*biopages)(SDunit*, int, int, uvlong*, int, int, long, uvlong);
 };
 
 struct SDreq {
