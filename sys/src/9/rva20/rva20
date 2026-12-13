@@ -61,6 +61,7 @@ misc
 #	gic
 	uarti8250
 	sdvirtio10	pci sdscsi
+	sdnvme
 
 	dtracysys
 	dtracytimer
