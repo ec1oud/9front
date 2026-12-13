@@ -166,6 +166,9 @@ gpiojh7110.$O: ../rva20/jh7110/gpiojh7110.c
 
 i2cjh7110.$O: ../rva20/jh7110/i2cjh7110.c
 	$CC $CFLAGS -I. ../rva20/jh7110/i2cjh7110.c
+
+pciejh7110.$O: ../rva20/jh7110/pciejh7110.c
+	$CC $CFLAGS -I. ../rva20/jh7110/pciejh7110.c
 <../boot/bootmkfile
 <../port/portmkfile
 <|../port/mkbootrules $CONF

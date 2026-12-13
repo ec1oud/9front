@@ -42,6 +42,7 @@ link
 	loopbackmedium
 #	netdevmedium
 	pciqemu		pci
+	pciejh7110	pci
 
 ip
 	tcp
