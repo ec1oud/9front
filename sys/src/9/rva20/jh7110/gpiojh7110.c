@@ -107,7 +107,7 @@ fieldset(u32int *b, int reg, uint pin, u32int v)
 	int o, s;
 	u32int m;
 
-	o = 4*(pinno(pin)/4);
+	o = pinno(pin)/4;		/* one word per four pins */
 	s = 8*(pinno(pin)%4);
 	m = 0xff << s;
 	b[reg+o] = (b[reg+o] & ~m) | ((v & 0xff) << s);
@@ -121,12 +121,17 @@ fieldset(u32int *b, int reg, uint pin, u32int v)
 static void
 configure(u32int *b, uint pin)
 {
-	int p, o;
+	int p, o, s;
+	u32int m;
 
 	p = pinno(pin);
 	fieldset(b, pin < Nsys? SysGpi: AonGpi, pin, p+2);
+	/* pad config is one byte per pin */
 	o = pin < Nsys? SysPadcfg: AonPadcfg;
-	b[o+p] = (b[o+p] & ~(Padie|Padsmt)) | Padie|Padsmt;
+	o += p/4;
+	s = 8*(p%4);
+	m = (Padie|Padsmt) << s;
+	b[o] = (b[o] & ~m) | m;
 	coherence();
 }
 
