@@ -26,6 +26,7 @@
 #include "mem.h"
 #include "dat.h"
 #include "fns.h"
+#include "io.h"
 #include "../port/pci.h"
 #include "../pcihost.h"
 #include "k1fns.h"
@@ -51,7 +52,12 @@ enum {
 	Conf0Combo	= 0x4000003f,
 
 	/* phy_ahb wrapper (word offsets) */
+	AhbIrqEn	= 0x000/4,
 	AhbLinkSts	= 0x004/4,
+	AhbIntxStatus	= 0x008/4,
+	AhbIntxEnSet	= 0x00c/4,
+	AhbIrqEnable	= 1<<0,
+	IntxBits	= 0xf<<6,	/* INTA..INTD */
 	AhbLinkSmlh	= 1<<1,
 	AhbLinkRdlh	= 1<<12,
 
@@ -71,6 +77,7 @@ enum {
 	AtuUpperTarget	= 0x018/4,
 	AtuUpperLimit	= 0x020/4,
 	AtuEnable	= 1u<<31,
+	AtuTypeMem	= 0x0,
 	AtuTypeCfg0	= 0x4,
 	AtuTypeCfg1	= 0x5,
 	AtuStride	= 0x200/4,	/* unrolled region spacing */
@@ -105,6 +112,7 @@ struct Pcieport {
 	uvlong	apmu, conf0, ahb, phy, phy0;
 	uvlong	mem, memsize;
 	uint	nlanes;
+	ulong	irq;
 	u32int	*dbi_r, *atu_r, *conf_r;
 	u32int	*apmu_r, *conf0_r, *ahb_r, *phy_r, *phy0_r;
 };
@@ -115,14 +123,14 @@ static Pcieport ports[] = {
 		0xca400000, 0xca700000, 0x9f000000,
 		0xd4282bd4, 0xd4282bcc, 0xc0c20000, 0xc0c10000, 0xc0b10000,
 		0x90000000, 0xf000000,
-		2,
+		2, 142,
 	},
 	{
 		"pciec",
 		0xca800000, 0xcab00000, 0xb7000000,
 		0xd4282bdc, 0xd4282bcc, 0xc0d20000, 0xc0d10000, 0xc0b10000,
 		0xa0000000, 0x17000000,
-		1,
+		1, 143,
 	},
 };
 
@@ -392,6 +400,108 @@ portmap(Pcieport *p)
 }
 
 /*
+ * Legacy INTx: downstream devices assert INTA..INTD, which the
+ * wrapper collects in one status word and signals on a single PLIC
+ * source.  A device's own status tells it whether the interrupt is
+ * its, so offer it to every registered handler.
+ */
+static struct {
+	void	(*f)(Ureg*, void*);
+	void	*a;
+} pcievec[8];
+
+static void
+k1pcienable(int tbdf, void (*f)(Ureg*, void*), void *a)
+{
+	int i;
+
+	USED(tbdf);
+	for(i = 0; i < nelem(pcievec); i++)
+		if(pcievec[i].f == nil){
+			pcievec[i].f = f;
+			pcievec[i].a = a;
+			return;
+		}
+	print("pciek1x: too many PCI interrupt handlers\n");
+}
+
+static void
+k1pcidisable(int tbdf, void (*f)(Ureg*, void*), void *a)
+{
+	int i;
+
+	USED(tbdf);
+	for(i = 0; i < nelem(pcievec); i++)
+		if(pcievec[i].f == f && pcievec[i].a == a)
+			pcievec[i].f = nil;
+}
+
+static void
+k1pcieintr(Ureg *u, void *a)
+{
+	Pcieport *p;
+	u32int st;
+	int i;
+
+	p = a;
+	st = p->ahb_r[AhbIntxStatus];
+	if((st & IntxBits) == 0)
+		return;
+	for(i = 0; i < nelem(pcievec); i++)
+		if(pcievec[i].f != nil)
+			pcievec[i].f(u, pcievec[i].a);
+	p->ahb_r[AhbIntxStatus] = st & IntxBits;	/* write 1 to clear */
+	coherence();
+}
+
+/*
+ * Outbound memory region 1 lets the CPU reach the device BARs that
+ * pcibusmap placed in [mem, mem+size); inbound region 0 lets device
+ * DMA reach RAM.  PCIWADDR is the identity on this kernel and all
+ * RAM is below 4G, so both windows are 1:1.
+ */
+static void
+k1maps(Pcieport *p)
+{
+	uint reg;
+	u32int hi;
+
+	reg = 1*AtuStride;
+	hi = (u32int)(p->mem + p->memsize - 1);
+	p->atu_r[reg + AtuLowerBase] = (u32int)p->mem;
+	p->atu_r[reg + AtuUpperBase] = 0;
+	p->atu_r[reg + AtuLimit] = hi;
+	p->atu_r[reg + AtuUpperLimit] = 0;
+	p->atu_r[reg + AtuLowerTarget] = (u32int)p->mem;
+	p->atu_r[reg + AtuUpperTarget] = 0;
+	coherence();
+	p->atu_r[reg + AtuCtrl1] = AtuTypeMem;
+	p->atu_r[reg + AtuCtrl2] = AtuEnable;
+	coherence();
+
+	reg = AtuInbound;
+	p->atu_r[reg + AtuLowerBase] = 0;
+	p->atu_r[reg + AtuUpperBase] = 0;
+	p->atu_r[reg + AtuLimit] = 0xffffffff;
+	p->atu_r[reg + AtuUpperLimit] = 0;
+	p->atu_r[reg + AtuLowerTarget] = 0;
+	p->atu_r[reg + AtuUpperTarget] = 0;
+	coherence();
+	p->atu_r[reg + AtuCtrl1] = AtuTypeMem;
+	p->atu_r[reg + AtuCtrl2] = AtuEnable;
+	coherence();
+}
+
+static void
+k1intxinit(Pcieport *p)
+{
+	p->ahb_r[AhbIntxEnSet] |= IntxBits;
+	p->ahb_r[AhbIrqEn] |= AhbIrqEnable;
+	coherence();
+	intrenable(p->irq, k1pcieintr, p, BUSUNKNOWN, "pcie");
+}
+
+/*
  * Register this port as the active host bridge and enumerate it.
  * Only one port can be enumerated: the PCI core keeps one bus-number
  * space and one config backend.
@@ -406,6 +516,7 @@ k1pciinit(Pcieport *p)
 
 	pciport = p;
 	pcihostregister(&k1host);
+	pciintrhost(k1pcienable, k1pcidisable);
 	fmtinstall('T', tbdffmt);
 	/* a PCIe link has only device 0; probing dev>0 reads phantoms */
 	pcimaxdno = 0;
@@ -437,6 +548,9 @@ k1pciinit(Pcieport *p)
 	base = p->mem;
 	ioa = 0;
 	pcibusmap(root, &base, &ioa, 1);
+
+	k1maps(p);
+	k1intxinit(p);
 
 	if(getconf("*pcihinv"))
 		pcihinv(root);
@@ -498,7 +612,7 @@ bringup(Pcieport *p)
 }
 
 void
-pciek1xinit(void)
+pciek1xlink(void)
 {
 	Pcieport *p;
 
