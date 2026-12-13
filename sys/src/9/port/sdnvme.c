@@ -67,6 +67,7 @@ struct Ctlr
 	u32int	dstrd;
 
 	u32int	nsq;
+	int	dead;		/* command timed out, controller stopped */
 
 	CQ	cq[1+1];
 	SQ	sq[1+MAXMACH];
@@ -77,6 +78,7 @@ struct Ctlr
 enum {
 	Maxxfer		= 1<<20,	/* cap on one command's transfer */
 	Nbatch		= 16,		/* commands submitted at once */
+	Nwait		= 1000,		/* 10ms ticks before a command is abandoned */
 };
 
 /* controller registers */
@@ -246,19 +248,51 @@ qring(SQ *sq)
 	ctlr->reg[DBell + ((sq-ctlr->sq)*2+0 << ctlr->dstrd)] = sq->tail & sq->mask;
 }
 
+/*
+ * A command that never completes means the controller or the translation
+ * below it is wedged.  Stop it and wait for it to go not-ready so a late
+ * completion cannot touch the waiter, which lives on the caller's stack.
+ */
+static void
+nvmedead(Ctlr *ctlr)
+{
+	int i;
+
+	ctlr->dead = 1;
+	ilock(&ctlr->intr);
+	ctlr->ints = 0;
+	ctlr->reg[IntMs] = ~0;		/* mask every interrupt */
+	ctlr->reg[CCfg] = 0;		/* abort outstanding commands */
+	iunlock(&ctlr->intr);
+	for(i = 0; i < 1000; i++){
+		if((ctlr->reg[CSts] & 1) == 0)
+			break;
+		delay(1);
+	}
+}
+
 static u32int
 wwait(WS *ws)
 {
 	Ctlr *ctlr = ws->queue->ctlr;
+	int i;
 
+	if(ctlr->dead)
+		return 0xffffffff;
 	while(waserror())
 		;
-	tsleep(ws->sleep, wdone, ws, 5);
-	while(!wdone(ws)){
-		nvmeintr(nil, ctlr);
+	for(i = 0; i < Nwait && !ctlr->dead; i++){
+		if(wdone(ws))
+			break;
 		tsleep(ws->sleep, wdone, ws, 10);
+		if(!wdone(ws))
+			nvmeintr(nil, ctlr);
 	}
 	poperror();
+	if(!wdone(ws)){
+		nvmedead(ctlr);
+		return 0xffffffff;
+	}
 	return ws->status;
 }
 
@@ -305,6 +339,8 @@ nvmebio(SDunit *u, int lun, int write, void *a, long count, uvlong lba)
 	USED(lun);
 
 	ctlr = u->dev->ctlr;
+	if(ctlr->dead)
+		error(Eio);
 	nsid = ctlr->nsid[u->subno];
 	s = u->secsize;
 	p = a;
@@ -779,8 +815,8 @@ nvmeenable(SDev *sd)
 	int to;
 
 	ctlr = sd->ctlr;
+	ctlr->dead = 0;
 
-	snprint(name, sizeof(name), "%s (%s)", sd->name, sd->ifc->name);
 	snprint(name, sizeof(name), "%s (%s)", sd->name, sd->ifc->name);
 	intrenable(ctlr->pci->intl, nvmeintr, ctlr, ctlr->pci->tbdf, name);
 
