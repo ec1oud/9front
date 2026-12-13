@@ -633,6 +633,15 @@ sdhbus(SDio *io, int width, int speed)
 		sdhclk(c, speed);
 }
 
+static char*
+sdhrctl(SDio *io, char *p, char *e)
+{
+	Ctlr *c;
+
+	c = io->aux;
+	return seprint(p, e, "\nerrors %d", c->nerr);
+}
+
 static SDio iosd = {
 	.name	= "sd",
 	.init	= sdhinit,
@@ -644,6 +653,7 @@ static SDio iosd = {
 	.bus	= sdhbus,
 	.nomultiread = 1,	/* multi-block reads lose the block sync */
 	.aux	= &sdctlr,
+	.rctl	= sdhrctl,
 };
 
 void

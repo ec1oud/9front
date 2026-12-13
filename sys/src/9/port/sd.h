@@ -209,6 +209,7 @@ struct SDio {
 	char	nomultiwrite;	/* quirk for usdhc */
 	char	nomultiread;	/* multi-block reads lose the block sync */
 	void	*aux;
+	char*	(*rctl)(SDio*, char*, char*);	/* controller stats for ctl */
 };
 
 extern void addmmcio(SDio *io);
