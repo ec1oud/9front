@@ -84,3 +84,4 @@ All C written for 9front **must follow the Plan 9 C style** (`style(6)`,
   (separately or in prose) when something is being extended or continued.
 - Explain reasoning thoroughly but succinctly, including details that
   might have been omitted from code comments
+- Add an Assisted-By: footer (not co-authored-by)
