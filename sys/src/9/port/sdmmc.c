@@ -108,6 +108,7 @@ struct Card {
 	uint	secsize;
 
 	int	retry;
+	int	nretry;		/* multiblock transfers re-issued after an error */
 };
 
 extern SDifc sdmmcifc;
@@ -633,6 +634,7 @@ static char*
 mmcrctl(SDunit *unit, char *p, char *e)
 {
 	Card *card = unit->dev->ctlr;
+	SDio *io = card->io;
 	int i;
 
 	if(card->sectors[0] == 0)
@@ -657,6 +659,11 @@ mmcrctl(SDunit *unit, char *p, char *e)
 		p = seprint(p, e, "\nboot %s",
 			((card->ext_csd[179]>>3)&7) == (unit->subno==0? 7: unit->subno)?
 			"enabled": "disabled" );
+
+	if(io->rctl != nil)
+		p = (*io->rctl)(io, p, e);
+
+	p = seprint(p, e, "\nretries %d", card->nretry);
 
 	p = seprint(p, e, "\ngeometry %llud %ld\n",
 		unit->sectors, unit->secsize);
@@ -698,9 +705,11 @@ mmcbio(SDunit *unit, int lun, int write, void *data, long nb, uvlong bno)
 	if(Multiblock && (write? !io->nomultiwrite: !io->nomultiread)){
 		b = bno;
 		tries = 0;
-		while(waserror())
+		while(waserror()){
 			if(++tries == 3)
 				nexterror();
+			card->nretry++;
+		}
 		(*io->iosetup)(io, write, buf, len, nb);
 		if(waserror()){
 			(*io->cmd)(io, &STOP_TRANSMISSION, 0, r);
