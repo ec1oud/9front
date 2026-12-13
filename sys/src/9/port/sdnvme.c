@@ -76,6 +76,7 @@ struct Ctlr
 
 enum {
 	Maxxfer		= 1<<20,	/* cap on one command's transfer */
+	Nbatch		= 16,		/* commands submitted at once */
 };
 
 /* controller registers */
@@ -99,37 +100,13 @@ enum {
 };
 
 static u32int*
-qcmd(WS *ws, Ctlr *ctlr, int adm, u32int opc, u32int nsid, void *data, ulong len)
+qfill(SQ *sq, WS *ws, u32int opc, u32int nsid, void *data, ulong len)
 {
 	u32int cid, *e, i, npages, off, first;
 	u64int pa, q, *pl;
-	SQ *sq;
+	Ctlr *ctlr;
 
-	if(!adm){
-	Retry:
-		splhi();
-		sq = &ctlr->sq[1+(m->machno % ctlr->nsq)];
-		if(conf.nmach > ctlr->nsq)
-			lock(sq);
-	} else {
-		qlock(ctlr);
-		sq = &ctlr->sq[0];
-	}
-	ws->sleep = &up->sleep;
-	ws->queue = sq;
-	ws->link = &sq->wait[sq->tail & sq->mask];
-	while(*ws->link != nil){
-		/* should be very rare */
-		if(!adm){
-			if(conf.nmach > ctlr->nsq)
-				unlock(sq);
-			sched();
-			goto Retry;
-		}
-		sched();
-	}
-	*ws->link = ws;
-
+	ctlr = sq->ctlr;
 	e = &sq->base[((cid = sq->tail++) & sq->mask)<<4];
 	e[0] = opc | cid<<16;
 	e[1] = nsid;
@@ -175,6 +152,38 @@ qcmd(WS *ws, Ctlr *ctlr, int adm, u32int opc, u32int nsid, void *data, ulong len
 	return e;
 }
 
+static u32int*
+qcmd(WS *ws, Ctlr *ctlr, int adm, u32int opc, u32int nsid, void *data, ulong len)
+{
+	SQ *sq;
+
+	if(!adm){
+	Retry:
+		splhi();
+		sq = &ctlr->sq[1+(m->machno % ctlr->nsq)];
+		if(conf.nmach > ctlr->nsq)
+			lock(sq);
+	} else {
+		qlock(ctlr);
+		sq = &ctlr->sq[0];
+	}
+	ws->sleep = &up->sleep;
+	ws->queue = sq;
+	ws->link = &sq->wait[sq->tail & sq->mask];
+	while(*ws->link != nil){
+		/* should be very rare */
+		if(!adm){
+			if(conf.nmach > ctlr->nsq)
+				unlock(sq);
+			sched();
+			goto Retry;
+		}
+		sched();
+	}
+	*ws->link = ws;
+	return qfill(sq, ws, opc, nsid, data, len);
+}
+
 static void
 nvmeintr(Ureg *, void *arg)
 {
@@ -205,6 +214,7 @@ nvmeintr(Ureg *, void *arg)
 				e[0], e[1], e[2], e[3]);
 
 			sq = &ctlr->sq[e[2] >> 16];
+			/* DW3's low 16 bits are the command ID */
 			wp = &sq->wait[e[3] & sq->mask];
 			if((ws = *wp) != nil && ws->link == wp){
 				Rendez *z = ws->sleep;
@@ -227,24 +237,20 @@ wdone(void *arg)
 	return *ws->link != ws;
 }
 
-static u32int
-wcmd(WS *ws, u32int *e)
+static void
+qring(SQ *sq)
 {
-	SQ *sq = ws->queue;
 	Ctlr *ctlr = sq->ctlr;
 
-	if(e != nil){
-		dmaflush(1, e, 64);
-	}
 	coherence();
 	ctlr->reg[DBell + ((sq-ctlr->sq)*2+0 << ctlr->dstrd)] = sq->tail & sq->mask;
-	if(sq > ctlr->sq) {
-		assert(sq == &ctlr->sq[1+(m->machno % ctlr->nsq)]);
-		if(conf.nmach > ctlr->nsq)
-			unlock(sq);
-		spllo();
-	} else
-		qunlock(sq->ctlr);
+}
+
+static u32int
+wwait(WS *ws)
+{
+	Ctlr *ctlr = ws->queue->ctlr;
+
 	while(waserror())
 		;
 	tsleep(ws->sleep, wdone, ws, 5);
@@ -254,6 +260,25 @@ wcmd(WS *ws, u32int *e)
 	}
 	poperror();
 	return ws->status;
+}
+
+static u32int
+wcmd(WS *ws, u32int *e)
+{
+	SQ *sq = ws->queue;
+	Ctlr *ctlr = sq->ctlr;
+
+	if(e != nil)
+		dmaflush(1, e, 64);
+	qring(sq);
+	if(sq > ctlr->sq) {
+		assert(sq == &ctlr->sq[1+(m->machno % ctlr->nsq)]);
+		if(conf.nmach > ctlr->nsq)
+			unlock(sq);
+		spllo();
+	} else
+		qunlock(sq->ctlr);
+	return wwait(ws);
 }
 
 void
@@ -268,11 +293,14 @@ checkstatus(u32int status, char *info)
 static long
 nvmebio(SDunit *u, int lun, int write, void *a, long count, uvlong lba)
 {
-	u32int nsid, s, n, m, off, st, *e;
+	u32int nsid, s, mx, n, *e, sts[Nbatch], bn[Nbatch];
 	u64int pa;
+	uvlong blba[Nbatch], endlba;
+	int i, nb, nbatch;
 	Ctlr *ctlr;
-	uchar *p;
-	WS ws;
+	SQ *sq;
+	uchar *p, *bp[Nbatch];
+	WS ws[Nbatch];
 
 	USED(lun);
 
@@ -280,40 +308,95 @@ nvmebio(SDunit *u, int lun, int write, void *a, long count, uvlong lba)
 	nsid = ctlr->nsid[u->subno];
 	s = u->secsize;
 	p = a;
-	ws.prp = nil;
-	m = ctlr->maxxfer / s;
-	if(m == 0)
-		m = 1;
+	mx = ctlr->maxxfer / s;
+	if(mx == 0)
+		mx = 1;
+	sq = &ctlr->sq[1+(m->machno % ctlr->nsq)];
+	/*
+	 * Leave one ring entry free: a full submission queue has the
+	 * same doorbell value as an empty one.
+	 */
+	nbatch = Nbatch;
+	if(nbatch > sq->mask)
+		nbatch = sq->mask;
+	if(nbatch == 0)
+		nbatch = 1;
+	endlba = lba + count;
+
 	while(count > 0){
-		if((n = count) > m)
-			n = m;
+		nb = 0;
+		if(waserror()){
+			for(i = 0; i < nb; i++)
+				if(ws[i].prp != nil)
+					free(ws[i].prp);
+			nexterror();
+		}
+		while(nb < nbatch && count > 0){
+			n = count > mx ? mx : count;
+			bp[nb] = p;
+			bn[nb] = n;
+			blba[nb] = lba;
+			ws[nb].prp = nil;
+			/*
+			 * A transfer spanning more than two pages needs
+			 * a PRP list.  Allocate one per command.
+			 */
+			pa = PCIWADDR(p);
+			if(n*s > 2*ctlr->mps - (pa & (ctlr->mps - 1))){
+				if((ws[nb].prp = mallocalign(ctlr->mps, ctlr->mps, 0, 0)) == nil)
+					error(Enomem);
+			}
+			p += n*s;
+			count -= n;
+			lba += n;
+			nb++;
+		}
+
 		/*
-		 * A transfer spanning more than two pages needs a
-		 * PRP list.  Allocate it only for those, and free it
-		 * as soon as the command completes.
+		 * Fill all the commands under the queue lock so another
+		 * request cannot take their wait slots.  If the queue is
+		 * full, let it drain and try again.
 		 */
-		pa = PCIWADDR(p);
-		off = pa & (ctlr->mps - 1);
-		if(n*s > 2*ctlr->mps - off){
-			if((ws.prp = mallocalign(ctlr->mps, ctlr->mps, 0, 0)) == nil)
-				error(Enomem);
+		for(;;){
+			splhi();
+			lock(sq);
+			for(i = 0; i < nb; i++)
+				if(sq->wait[(sq->tail + i) & sq->mask] != nil)
+					break;
+			if(i == nb)
+				break;
+			unlock(sq);
+			spllo();
+			sched();
 		}
-		e = qcmd(&ws, ctlr, 0, write ? 0x01 : 0x02, nsid, p, n*s);
-		e[10] = lba;
-		e[11] = lba>>32;
-		e[12] = n-1;
-		e[13] = (count>n)<<6;	/* sequential request */
-		e[14] = 0;
-		e[15] = 0;
-		st = wcmd(&ws, e);
-		if(ws.prp != nil){
-			free(ws.prp);
-			ws.prp = nil;
+		poperror();
+		for(i = 0; i < nb; i++){
+			ws[i].sleep = &up->sleep;
+			ws[i].queue = sq;
+			ws[i].link = &sq->wait[sq->tail & sq->mask];
+			*ws[i].link = &ws[i];
+			e = qfill(sq, &ws[i], write ? 0x01 : 0x02, nsid, bp[i], bn[i]*s);
+			e[10] = blba[i];
+			e[11] = blba[i]>>32;
+			e[12] = bn[i]-1;
+			e[13] = (blba[i] + bn[i] < endlba)<<6;	/* sequential */
+			e[14] = 0;
+			e[15] = 0;
+			dmaflush(1, e, 64);
 		}
-		checkstatus(st, write ? "write" : "read");
-		p += n*s;
-		count -= n;
-		lba += n;
+		qring(sq);
+		unlock(sq);
+		spllo();
+
+		for(i = 0; i < nb; i++){
+			sts[i] = wwait(&ws[i]);
+			if(ws[i].prp != nil){
+				free(ws[i].prp);
+				ws[i].prp = nil;
+			}
+		}
+		for(i = 0; i < nb; i++)
+			checkstatus(sts[i], write ? "write" : "read");
 	}
 	if(!write){
 		dmaflush(0, a, p - (uchar*)a);
@@ -697,6 +780,7 @@ nvmeenable(SDev *sd)
 
 	ctlr = sd->ctlr;
 
+	snprint(name, sizeof(name), "%s (%s)", sd->name, sd->ifc->name);
 	snprint(name, sizeof(name), "%s (%s)", sd->name, sd->ifc->name);
 	intrenable(ctlr->pci->intl, nvmeintr, ctlr, ctlr->pci->tbdf, name);
 
