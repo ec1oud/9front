@@ -280,12 +280,11 @@ jh7110pcieintr(Ureg *u, void *a)
 
 	USED(a);
 	st = apb[IstatusLocal];
-	if((st & Intx) == 0)
-		return;
-	for(i = 0; i < nelem(pcievec); i++)
-		if(pcievec[i].f != nil)
-			pcievec[i].f(u, pcievec[i].a);
-	apb[IstatusLocal] = st & Intx;	/* write one to clear */
+	if(st & Intx)
+		for(i = 0; i < nelem(pcievec); i++)
+			if(pcievec[i].f != nil)
+				pcievec[i].f(u, pcievec[i].a);
+	apb[IstatusLocal] = st;	/* acknowledge every pending event */
 	coherence();
 }
 
@@ -430,7 +429,13 @@ pciejh7110link(void)
 	pcibusmap(root, &base, &ioa, 1);
 
 	pciintrhost(jh7110pcienable, jh7110pcidisable);
-	apb[ImaskLocal] |= Intx;
+	/*
+	 * Only INTx is used.  Mask the other local events: their status
+	 * bits latch and would otherwise hold the shared, level-triggered
+	 * PLIC source up; clear whatever the firmware left pending.
+	 */
+	apb[ImaskLocal] = Intx;
+	apb[IstatusLocal] = ~0;
 	coherence();
 	intrenable(Pcie1Irq, jh7110pcieintr, nil, BUSUNKNOWN, "pcie");
 
