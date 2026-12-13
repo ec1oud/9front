@@ -798,12 +798,13 @@ static long
 sdbio(Chan* c, int write, char* a, long len, uvlong off)
 {
 	int nchange, hard, allocd, locked;
+	int i, npa, off0;
 	long l;
 	uchar *b;
 	SDpart *pp;
 	SDunit *unit;
 	ulong max, nb, offset;
-	uvlong bno;
+	uvlong bno, *pa;
 
 	unit = c->aux;
 	qlock(&unit->ctl);
@@ -858,6 +859,50 @@ sdbio(Chan* c, int write, char* a, long len, uvlong off)
 	if(offset+len > nb*unit->secsize)
 		len = nb*unit->secsize - offset;
 	hard = offset || write && len%unit->secsize;
+
+	/*
+	 * Let a driver DMA straight from the user's pages, so the
+	 * transfer need not be bounced through kernel memory.  Only for
+	 * large, sector-aligned transfers, and only when nothing is
+	 * swapped out that could move the pages under the DMA.
+	 */
+	if(!hard && len >= 128*1024 && len%unit->secsize == 0
+	&& swapimage == nil && unit->dev->ifc->biopages != nil){
+		off0 = (uintptr)a & (BY2PG-1);
+		npa = (off0 + len + BY2PG - 1)/BY2PG;
+		if((pa = malloc(npa*sizeof(uvlong))) != nil){
+			if(waserror()){
+				free(pa);
+				if(locked)
+					qunlock(&unit->ctl);
+				nexterror();
+			}
+			l = -1;
+			for(i = 0; i < npa; i++){
+				uchar *va;
+
+				va = (uchar*)((uintptr)a & -BY2PG) +
+					(ulong)i*BY2PG;
+				(void)*(volatile uchar*)va;	/* fault it in */
+				if((pa[i] = userpa(va, !write)) == (uvlong)-1)
+					break;
+			}
+			if(i == npa)
+				l = (*unit->dev->ifc->biopages)(unit, 0,
+					write, pa, npa, off0, len, bno);
+			poperror();
+			free(pa);
+			if(l >= 0){
+				if(len > l)
+					len = l;
+				if(locked){
+					qunlock(&unit->ctl);
+					poperror();
+				}
+				return len;
+			}
+		}
+	}
 
 	if(iskaddr(a) && ((uintptr)a & (BY2PG-1))==0 && !hard) {
 		b = (uchar*)a;

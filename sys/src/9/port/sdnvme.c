@@ -101,11 +101,16 @@ enum {
 	DBell = 0x1000/4,
 };
 
+/*
+ * Fill one submission.  pa is the physical address of the first byte;
+ * if pas is non-nil it holds the page addresses that follow, else the
+ * buffer is assumed physically contiguous from pa.
+ */
 static u32int*
-qfill(SQ *sq, WS *ws, u32int opc, u32int nsid, void *data, ulong len)
+qfillp(SQ *sq, WS *ws, u32int opc, u32int nsid, u64int pa, u64int *pas, ulong len)
 {
 	u32int cid, *e, i, npages, off, first;
-	u64int pa, q, *pl;
+	u64int q, *pl;
 	Ctlr *ctlr;
 
 	ctlr = sq->ctlr;
@@ -117,15 +122,13 @@ qfill(SQ *sq, WS *ws, u32int opc, u32int nsid, void *data, ulong len)
 	e[4] = 0;
 	e[5] = 0;
 	if(len > 0){
-		dmaflush(1, data, len);
-		pa = PCIWADDR(data);
 		e[6] = pa;
 		e[7] = pa>>32;
 		off = pa & (ctlr->mps - 1);
 		if(len <= ctlr->mps - off)
 			q = 0;
 		else if(len <= 2*ctlr->mps - off)
-			q = PCIWADDR((uchar*)data + (ctlr->mps - off));
+			q = pas != nil ? pas[0] : pa + (ctlr->mps - off);
 		else {
 			/*
 			 * More than two pages: PRP2 must point at a
@@ -140,7 +143,8 @@ qfill(SQ *sq, WS *ws, u32int opc, u32int nsid, void *data, ulong len)
 				panic("sdnvme: prp list overflow");
 			pl = ws->prp;
 			for(i = 0; i < npages; i++)
-				pl[i] = PCIWADDR((uchar*)data + first + i*ctlr->mps);
+				pl[i] = pas != nil ? pas[i] :
+					pa + first + i*ctlr->mps;
 			dmaflush(1, pl, npages*sizeof(u64int));
 			q = PCIWADDR(pl);
 		}
@@ -152,6 +156,15 @@ qfill(SQ *sq, WS *ws, u32int opc, u32int nsid, void *data, ulong len)
 	e[8] = q;
 	e[9] = q>>32;
 	return e;
+}
+
+static u32int*
+qfill(SQ *sq, WS *ws, u32int opc, u32int nsid, void *data, ulong len)
+{
+	if(len > 0)
+		dmaflush(1, data, len);
+	return qfillp(sq, ws, opc, nsid, len > 0 ? PCIWADDR(data) : 0,
+		nil, len);
 }
 
 static u32int*
@@ -184,6 +197,29 @@ qcmd(WS *ws, Ctlr *ctlr, int adm, u32int opc, u32int nsid, void *data, ulong len
 	}
 	*ws->link = ws;
 	return qfill(sq, ws, opc, nsid, data, len);
+}
+
+static u32int*
+qcmdv(WS *ws, Ctlr *ctlr, u32int opc, u32int nsid, u64int pa, u64int *pas, ulong len)
+{
+	SQ *sq;
+
+Retry:
+	splhi();
+	sq = &ctlr->sq[1+(m->machno % ctlr->nsq)];
+	if(conf.nmach > ctlr->nsq)
+		lock(sq);
+	ws->sleep = &up->sleep;
+	ws->queue = sq;
+	ws->link = &sq->wait[sq->tail & sq->mask];
+	while(*ws->link != nil){
+		if(conf.nmach > ctlr->nsq)
+			unlock(sq);
+		sched();
+		goto Retry;
+	}
+	*ws->link = ws;
+	return qfillp(sq, ws, opc, nsid, pa, pas, len);
 }
 
 static void
@@ -438,6 +474,85 @@ nvmebio(SDunit *u, int lun, int write, void *a, long count, uvlong lba)
 		dmaflush(0, a, p - (uchar*)a);
 	}
 	return p - (uchar*)a;
+}
+
+/*
+ * As nvmebio, but the data is described by physical page addresses so
+ * a user buffer can be used without a kernel bounce copy.  pa[0] is the
+ * page containing the first byte; off is the byte's offset in it.
+ */
+static long
+nvmebiov(SDunit *u, int lun, int write, uvlong *pa, int npa, int off,
+	long count, uvlong lba)
+{
+	u32int nsid, s, mx, n, *e, st;
+	uvlong abs, endlba, l, pa0;
+	long done, left, len;
+	int i, pi, fo, pages;
+	Ctlr *ctlr;
+	WS ws;
+
+	USED(lun);
+	ctlr = u->dev->ctlr;
+	if(ctlr->dead || ctlr->mps != BY2PG)
+		return -1;
+	nsid = ctlr->nsid[u->subno];
+	s = u->secsize;
+	mx = ctlr->maxxfer / s;
+	if(mx == 0)
+		mx = 1;
+	endlba = lba + count/s;
+
+	l = lba;
+	done = 0;
+	left = count;
+	while(left > 0){
+		len = left > mx*s ? mx*s : left;
+		abs = off + done;
+		pi = abs / BY2PG;
+		fo = abs % BY2PG;
+		if(pi >= npa)
+			error(Eio);
+		pa0 = pa[pi] + fo;
+		pages = len > BY2PG - fo ?
+			(len - (BY2PG - fo) + BY2PG - 1)/BY2PG : 0;
+		if(pages > 0 && pi + pages >= npa)
+			error(Eio);
+
+		ws.prp = nil;
+		if(len > 2*ctlr->mps - fo){
+			if((ws.prp = mallocalign(ctlr->mps, ctlr->mps, 0, 0)) == nil)
+				error(Enomem);
+		}
+		if(write)
+			for(i = 0; i <= pages; i++)
+				dmaflush(1, KADDR((uintptr)pa[pi+i]), BY2PG);
+
+		n = len/s;
+		e = qcmdv(&ws, ctlr, write ? 0x01 : 0x02, nsid, pa0,
+			pages > 0 ? &pa[pi+1] : nil, len);
+		e[10] = l;
+		e[11] = l>>32;
+		e[12] = n-1;
+		e[13] = (l + n < endlba)<<6;	/* sequential */
+		e[14] = 0;
+		e[15] = 0;
+		st = wcmd(&ws, e);
+
+		if(ws.prp != nil){
+			free(ws.prp);
+			ws.prp = nil;
+		}
+		if(!write)
+			for(i = 0; i <= pages; i++)
+				dmaflush(0, KADDR((uintptr)pa[pi+i]), BY2PG);
+		checkstatus(st, write ? "write" : "read");
+
+		l += n;
+		done += len;
+		left -= len;
+	}
+	return count;
 }
 
 static int
@@ -972,4 +1087,5 @@ SDifc sdnvmeifc = {
 	.rio		= nvmerio,
 	.rctl		= nvmerctl,
 	.bio		= nvmebio,
+	.biopages	= nvmebiov,
 };
