@@ -3,8 +3,9 @@
  *
  * The controller is the Synopsys DesignWare Mobile Storage Host
  * Controller, not SDHCI: registers live at 0x000-0x110 and the data
- * FIFO is separate.  This driver uses polled PIO, no IDMAC, which is
- * enough to bring up the card and filesystems.
+ * FIFO is separate.  Data moves through the internal DMA controller
+ * (IDMAC) using a list of two-buffer descriptors, polled rather than
+ * interrupt driven.
  *
  * The card-detect pin is a GPIO in the VF2 device tree; for now the
  * driver assumes the card is present, which is true for a boot with
@@ -134,6 +135,12 @@ enum {					/* Cmdreg */
 	CmdIndx		= 0x3f,
 };
 
+enum {					/* Bmod */
+	BmodSwr		= 1U << 0,
+	BmodFixedburst	= 1U << 1,
+	BmodIdmac	= 1U << 7,
+};
+
 enum {					/* Status */
 	StatusBusy	= 1U << 9,
 	StatusFifocnt	= 0x1fff << 17,
@@ -143,8 +150,35 @@ enum {
 	Msize		= 0x2,		/* FIFO burst size: 8 transfers */
 };
 
+enum {					/* Idsts / Idinten */
+	IdTxdma		= 1U << 0,	/* host to card complete */
+	IdRxdma		= 1U << 1,	/* card to host complete */
+	IdFbe		= 1U << 2,	/* fatal bus error */
+	IdDu		= 1U << 4,	/* descriptor unavailable */
+	IdCes		= 1U << 5,	/* card error summary */
+	IdNis		= 1U << 8,
+	IdAis		= 1U << 9,
+};
+
+enum {					/* descriptor ctl word */
+	DscOwn		= 1U << 31,
+	DscFirst	= 1U << 3,
+	DscLast		= 1U << 2,
+	DscNoint	= 1U << 1,
+
+	Dmamax		= 8192,		/* bytes per descriptor, two buffers */
+};
+
 #define Setfifoth(m, r, t)	(((m) & 7) << 28 \
 				| ((r) & 0xfff) << 16 | ((t) & 0xfff))
+
+typedef struct Desc Desc;
+struct Desc {
+	u32int	ctl;		/* own, first/last, interrupt */
+	u32int	len;		/* buffer 1 size, buffer 2 size at bit 13 */
+	u32int	buf1;
+	u32int	buf2;		/* second buffer address, 0 if unused */
+};
 
 typedef struct Ctlr Ctlr;
 struct Ctlr {
@@ -162,6 +196,8 @@ struct Ctlr {
 	int	pendclk;	/* clock change deferred until the transfer ends */
 	ulong	pendspeed;
 	int	nerr;
+	Desc	*desc;		/* descriptor list, grown as needed */
+	int	desclen;
 };
 
 static Ctlr sdctlr = {
@@ -224,13 +260,6 @@ sdhclk(Ctlr *c, ulong speed)
 	}
 	if(speed > c->bus_hz)
 		speed = c->bus_hz;
-	/*
-	 * Keep the card at half its 50MHz rating for now: the polled
-	 * PIO path is only proven reliable at 25MHz.  IDMAC (or a
-	 * careful re-test) is needed before going faster.
-	 */
-	if(speed > 25000000)
-		speed = 25000000;
 	c->speed = speed;
 	div = c->bus_hz / speed;
 	if(c->bus_hz % speed != 0 && c->bus_hz > speed)
@@ -273,6 +302,13 @@ sdhreset(Ctlr *c)
 			break;
 		microdelay(100);
 	}
+	wr32(c, Bmod, BmodSwr);
+	for(i = 0; i < 1000; i++){
+		if((rd32(c, Bmod) & BmodSwr) == 0)
+			break;
+		microdelay(10);
+	}
+	wr32(c, Idinten, 0);
 	wr32(c, Pwren, 1);
 	wr32(c, Tmout, 0xffffffff);
 	switch(c->width){
@@ -464,148 +500,142 @@ sdhcmd(SDio *io, SDiocmd *cmd, u32int arg, u32int *resp)
 	return 0;
 }
 
+/*
+ * Build a descriptor list for buf, which is physically contiguous:
+ * kernel memory is identity mapped, and sdmmc's bounce buffers come
+ * from mallocalign.  Each descriptor covers up to two 4K buffers,
+ * because the size fields are 13 bits.  The list is not chained; the
+ * controller walks it in order and stops at the last descriptor.
+ */
 static void
-sdhiosetup(SDio *io, int, void *buf, int bsize, int bcount)
+sdhdesc(Ctlr *c, uchar *buf, int len)
 {
-	Ctlr *c;
+	int n, sz;
+	uintptr pa;
+	u32int f;
+	Desc *d;
 
-	USED(buf);
-	c = io->aux;
-	wr32(c, Blksiz, bsize);
-	wr32(c, Bytcnt, bsize * bcount);
-	wr32(c, Intmask, 0);
-	sdhfifoabort(c);
+	n = (len + Dmamax-1) / Dmamax;
+	sz = n * sizeof(Desc);
+	if(sz > c->desclen){
+		if(c->desc != nil)
+			free(c->desc);
+		c->desc = mallocalign(sz, BY2PG, 0, 0);
+		c->desclen = 0;
+		if(c->desc == nil)
+			error(Enomem);
+		c->desclen = sz;
+	}
+	pa = PADDR(buf);
+	f = DscOwn | DscFirst | DscNoint;
+	for(d = c->desc; len > 0; d++){
+		if(n-- == 1)
+			f = (f & ~DscNoint) | DscLast;
+		d->ctl = f;
+		f &= ~DscFirst;
+		d->buf1 = (u32int)pa;
+		if(len <= Dmamax/2){
+			d->buf2 = 0;
+			d->len = len;
+		}else{
+			d->buf2 = (u32int)(pa + Dmamax/2);
+			d->len = (Dmamax/2) |
+				((len <= Dmamax? len - Dmamax/2: Dmamax/2) << 13);
+		}
+		pa += Dmamax;
+		len -= Dmamax;
+	}
+	cachedwbse(c->desc, sz);
 }
 
+static void
+sdhiosetup(SDio *io, int write, void *buf, int bsize, int bcount)
+{
+	Ctlr *c;
+	int len;
+
+	c = io->aux;
+	len = bsize * bcount;
+	wr32(c, Intmask, 0);
+	sdhfifoabort(c);
+	sdhdesc(c, buf, len);
+	if(write)
+		cachedwbse(buf, len);
+	wr32(c, Idsts, ~0);
+	wr32(c, Idinten, (write? IdTxdma: IdRxdma) | IdNis | IdAis);
+	wr32(c, Dbaddr, (u32int)PADDR(c->desc));
+	wr32(c, Ctrl, rd32(c, Ctrl) | CtrlDmaen | CtrlUseidmac);
+	wr32(c, Bmod, BmodFixedburst | BmodIdmac);
+	wr32(c, Blksiz, bsize);
+	wr32(c, Bytcnt, len);
+}
+
+/*
+ * Data moves by IDMAC.  Wait for the controller to finish the card
+ * side of the transfer (DATAOVER), then for the DMA to drain the last
+ * bytes to or from memory.  A CRC error after DATAOVER is the extra
+ * block a multi-block read streams before CMD12, not part of what we
+ * asked for; the PIO path tolerated it in the same place.
+ */
 static void
 sdhio(SDio *io, int write, uchar *buf, int len)
 {
 	Ctlr *c;
-	volatile u32int *fifo, *sts;
-	u32int st, x, intr;
-	uchar *p;
-	int cnt, n, orig;
+	u32int id, intr;
 	ulong now;
 
 	c = io->aux;
-	p = buf;
-	orig = len;
-	now = m->ticks;
-	fifo = &c->regs[c->fifo];
-	sts = &c->regs[Status];
-
-	if(write){
-		while(len > 0){
-			st = rd32(c, Status);
-			cnt = (st & StatusFifocnt) >> 17;
-			if(cnt < c->fifodepth){
-				if(len >= 4){
-					x = p[0] | p[1]<<8 | p[2]<<16 | p[3]<<24;
-					wr32(c, c->fifo, x);
-					p += 4;
-					len -= 4;
-				} else {
-					x = 0;
-					for(n = 0; n < len; n++)
-						x |= p[n] << (8*n);
-					wr32(c, c->fifo, x);
-					len = 0;
-				}
-			} else {
-				intr = rd32(c, Rintsts);
-				if(intr & IntErr)
-					goto ioerr;
-				if((long)(m->ticks - now) > 5*HZ)
-					goto timeout;
-				microdelay(10);
-			}
-		}
-	} else {
-		/*
-		 * Drain every word the FIFO holds before polling again:
-		 * a fenced Status read per word is slower than the 50MHz
-		 * card, and the RX FIFO then overruns (reported as a data
-		 * CRC error).  When it runs dry, spin rather than sleep for
-		 * 10us, or the next block can overrun us.
-		 */
-		while(len >= 4){
-			cnt = (*sts & StatusFifocnt) >> 17;
-			if(cnt == 0){
-				intr = rd32(c, Rintsts);
-				if(intr & IntErr)
-					goto ioerr;
-				if((long)(m->ticks - now) > 5*HZ)
-					goto timeout;
-				continue;
-			}
-			if(cnt > len/4)
-				cnt = len/4;
-			while(cnt-- > 0){
-				x = *fifo;
-				p[0] = x;
-				p[1] = x >> 8;
-				p[2] = x >> 16;
-				p[3] = x >> 24;
-				p += 4;
-				len -= 4;
-			}
-		}
-		if(len > 0){
-			while(((*sts & StatusFifocnt) >> 17) == 0){
-				intr = rd32(c, Rintsts);
-				if(intr & IntErr)
-					goto ioerr;
-				if((long)(m->ticks - now) > 5*HZ)
-					goto timeout;
-			}
-			x = *fifo;
-			for(n = 0; n < len; n++)
-				p[n] = x >> (8*n);
-			len = 0;
-		}
-	}
-
 	now = m->ticks;
 	for(;;){
 		intr = rd32(c, Rintsts);
-		/*
-		 * Once DATAOVER is set the byte count is satisfied.  The card
-		 * keeps streaming the next block until CMD12, and that partial
-		 * block sets DCRC; it is not part of what we asked for.  A real
-		 * CRC error before the byte count is met is caught above.
-		 */
-		if(intr & IntDataover){
-			if(intr & (IntErr & ~IntDcrc))
-				goto ioerr;
-			if(intr & IntDcrc){
-				sdhfifoabort(c);	/* drop the trailing block */
-				c->datapending = 0;
-				return;
-			}
+		id = rd32(c, Idsts);
+		if(intr & IntDataover)
 			break;
-		}
-		if(intr & IntErr)
+		if(intr & (IntErr & ~IntDcrc))
+			goto ioerr;
+		if(id & (IdFbe|IdDu))
 			goto ioerr;
 		if((long)(m->ticks - now) > 5*HZ)
 			goto timeout;
 		microdelay(10);
 	}
-	wr32(c, Rintsts, Allintclr);
+	for(;;){
+		id = rd32(c, Idsts);
+		if(id & (IdTxdma|IdRxdma))
+			break;
+		if(id & (IdFbe|IdDu))
+			goto ioerr;
+		if((long)(m->ticks - now) > 5*HZ)
+			goto timeout;
+		microdelay(10);
+	}
+	intr = rd32(c, Rintsts);
+	id = rd32(c, Idsts);
+	wr32(c, Idinten, 0);
+	wr32(c, Idsts, ~0);
+	if(intr & (IntErr & ~IntDcrc))
+		goto ioerr;
+	if(intr & IntDcrc)
+		sdhfifoabort(c);	/* drop the trailing block */
+	else
+		wr32(c, Rintsts, Allintclr);
 	c->datapending = 0;
+	if(!write)
+		cachedinvse(buf, len);
 	return;
 
 ioerr:
-	print("sdjh7110: %s error intr %#ux status %#ux at %d/%d\n",
-		write? "write": "read", intr, rd32(c, Status), orig-len, orig);
+	print("sdjh7110: %s dma error idsts %#ux intr %#ux status %#ux\n",
+		write? "write": "read", id, intr, rd32(c, Status));
 	c->datapending = 0;
 	c->nerr++;
 	sdhreset(c);
 	error(Eio);
 
 timeout:
-	print("sdjh7110: %s timeout intr %#ux status %#ux at %d/%d\n",
-		write? "write": "read", rd32(c, Rintsts), rd32(c, Status),
-		orig-len, orig);
+	print("sdjh7110: %s dma timeout idsts %#ux intr %#ux status %#ux\n",
+		write? "write": "read", rd32(c, Idsts), rd32(c, Rintsts),
+		rd32(c, Status));
 	c->datapending = 0;
 	sdhreset(c);
 	error(Eio);
@@ -617,17 +647,24 @@ sdhbus(SDio *io, int width, int speed)
 	Ctlr *c;
 
 	c = io->aux;
-	c->width = width;
-	switch(width){
-	case 1:
-		wr32(c, Ctype, Ctype1bit);
-		break;
-	case 4:
-		wr32(c, Ctype, Ctype4bit);
-		break;
-	case 8:
-		wr32(c, Ctype, Ctype8bit);
-		break;
+	/*
+	 * A zero width means only the speed is changing; keep the bus
+	 * width we last programmed.  sdmmc does this when it switches
+	 * a card into high speed after setting the width.
+	 */
+	if(width != 0){
+		c->width = width;
+		switch(width){
+		case 1:
+			wr32(c, Ctype, Ctype1bit);
+			break;
+		case 4:
+			wr32(c, Ctype, Ctype4bit);
+			break;
+		case 8:
+			wr32(c, Ctype, Ctype8bit);
+			break;
+		}
 	}
 	if(speed)
 		sdhclk(c, speed);
@@ -639,7 +676,8 @@ sdhrctl(SDio *io, char *p, char *e)
 	Ctlr *c;
 
 	c = io->aux;
-	return seprint(p, e, "\nerrors %d", c->nerr);
+	return seprint(p, e, "\nerrors %d speed %lud width %d",
+		c->nerr, c->speed, c->width);
 }
 
 static SDio iosd = {
@@ -651,7 +689,6 @@ static SDio iosd = {
 	.iosetup = sdhiosetup,
 	.io	= sdhio,
 	.bus	= sdhbus,
-	.nomultiread = 1,	/* multi-block reads lose the block sync */
 	.aux	= &sdctlr,
 	.rctl	= sdhrctl,
 };
