@@ -87,6 +87,8 @@ fn clone{
 		git/fs
 		@ {builtin cd $tree && tar cif /fd/1 .} | @ {tar xf /fd/0} \
 			|| die 'checkout failed:' $status
+		for(f in `$nl{cd $tree && walk | filterignore -i})
+			rm -rf $f
 		{for(f in `$nl{cd $tree && walk -f})
 			echo 'T NOQID 0 '$f} > .git/INDEX9
 	}

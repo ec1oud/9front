@@ -7,7 +7,7 @@ fn merge{
 	basebr=$gitfs/object/$2/tree
 	theirbr=$gitfs/object/$3/tree
 
-	all=`$nl{{git/query -c $1 $2; git/query -c $2 $3} | sed 's/^..//' | sort | uniq}
+	all=`$nl{{git/query -c $1 $2; git/query -c $2 $3} | sed 's/^..//' | sort | uniq | filterignore}
 	for(f in $all){
 		ours=$ourbr/$f
 		base=$basebr/$f

@@ -14,6 +14,6 @@ if(~ $#* 0)
 	exec aux/usage
 
 paths=`$nl{cleanname -d $gitrel $* | drop $gitroot}
-walk -f ./$paths | grep -v '^(./)?.git/' | \
+walk -f ./$paths | grep -v '^(./)?.git/' | filterignore | \
 	sed 's/^/'$s' NOQID 0 /' >> .git/INDEX9
 exit ''

@@ -29,6 +29,56 @@ fn drop {
 	' $*
 }
 
+# Drop paths matched by $home/lib/git/ignore or /sys/lib/git/ignore.
+# With -i, print the ignored paths instead.
+fn filterignore{
+	invert=0
+	if(~ $1 -i){
+		invert=1
+		shift
+	}
+	awk -v 'invert='^$invert '
+	BEGIN {
+		n = 0
+		home = ENVIRON["home"]
+		if(home != "")
+			load(home "/lib/git/ignore")
+		load("/sys/lib/git/ignore")
+	}
+	function add(s){
+		sub(/^[ \t]+/, "", s)
+		sub(/[ \t]+$/, "", s)
+		if(s == "" || substr(s, 1, 1) == "#")
+			return
+		while(substr(s, 1, 2) == "./")
+			s = substr(s, 3)
+		while(substr(s, 1, 1) == "/")
+			s = substr(s, 2)
+		while(length(s) > 0 && substr(s, length(s)) == "/")
+			s = substr(s, 1, length(s) - 1)
+		if(s != "")
+			pat[n++] = s
+	}
+	function load(file,   s){
+		while((getline s < file) > 0)
+			add(s)
+	}
+	function ignored(p,   i, l){
+		while(substr(p, 1, 2) == "./")
+			p = substr(p, 3)
+		while(substr(p, 1, 1) == "/")
+			p = substr(p, 2)
+		for(i = 0; i < n; i++){
+			l = length(pat[i])
+			if(substr(p, 1, l) == pat[i] && (length(p) == l || substr(p, l+1, 1) == "/"))
+				return 1
+		}
+		return 0
+	}
+	ignored($0) == invert + 0 { print }
+	'
+}
+
 fn mergeperm {
 	if(~ $1 /dev/null && cmp $2 $3>/dev/null)
 		status=gone

@@ -323,6 +323,7 @@ int	showprogress(int, int);
 u64int	murmurhash2(void*, usize);
 Qid	parseqid(char*);
 int	charval(int);
+int	pathignored(char*);
 
 /* packing */
 void	dtinit(Dtab *, Object*);

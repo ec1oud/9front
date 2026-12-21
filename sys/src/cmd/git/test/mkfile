@@ -6,6 +6,7 @@ TEST=\
 	diff\
 	export\
 	ftype\
+	ignore\
 	lca\
 	merge\
 	noam\

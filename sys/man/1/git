@@ -208,6 +208,18 @@ Git stores snapshots of the working directory.
 Files can either be in a tracked or untracked state.
 Untracked files will be ignored.
 .PP
+Paths listed in either
+.B $home/lib/git/ignore
+or
+.B /sys/lib/git/ignore,
+one per line and relative to the repository root,
+are ignored in the working tree.
+They are not checked out, updated, added, or reported by
+.IR git/walk ,
+and a listed directory ignores everything below it.
+These files hold local preferences, such as omitting
+upstream directories that aren't needed on Plan 9.
+.PP
 This history is stored in the
 .B .git
 directory.
@@ -299,7 +311,7 @@ serves repositories using the
 .B git://
 protocol over stdin.
 By default, it serves them read-only.
-The 
+The
 .B -w
 flag, it allows pushing into repositories.
 The
@@ -308,7 +320,7 @@ The
 flag serves repositories relative to
 .IR path .
 .PP
-.I Git/fs 
+.I Git/fs
 serves a file system on
 .BR $repo/.git/fs .
 For full documentation, see
@@ -335,7 +347,7 @@ If
 is undefined
 .IR hold (1)
 is used.
-The 
+The
 .B -m
 flag supplies the commit message directly.
 The
@@ -689,6 +701,12 @@ The contents of this file are used as fallbacks for the per-repository config.
 .B /sys/lib/git/config
 The system-wide configuration for git.
 The contents of this file are used as fallbacks for the per-user config.
+.TP
+.B $home/lib/git/ignore
+The user-wide list of working tree paths to ignore.
+.TP
+.B /sys/lib/git/ignore
+The system-wide list of working tree paths to ignore.
 .SH SEE ALSO
 .IR diff (1),
 .IR patch (1),

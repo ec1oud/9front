@@ -329,6 +329,82 @@ hassuffix(char *base, char *suf)
 	return 0;
 }
 
+static char	**ignpat;
+static int	nignpat;
+static int	ignloaded;
+
+static void
+addignpat(char *s)
+{
+	char *p, *e;
+
+	p = strip(s);
+	if(*p == 0 || *p == '#')
+		return;
+	while(p[0] == '.' && p[1] == '/')
+		p += 2;
+	while(*p == '/')
+		p++;
+	e = p + strlen(p);
+	while(e > p && e[-1] == '/')
+		e--;
+	*e = 0;
+	if(*p == 0)
+		return;
+	ignpat = erealloc(ignpat, (nignpat+1)*sizeof(char*));
+	ignpat[nignpat++] = estrdup(p);
+}
+
+static void
+loadignfile(char *path)
+{
+	Biobuf *f;
+	char *ln;
+
+	if((f = Bopen(path, OREAD)) == nil)
+		return;
+	while((ln = Brdstr(f, '\n', 1)) != nil){
+		addignpat(ln);
+		free(ln);
+	}
+	Bterm(f);
+}
+
+/*
+ * Paths in $home/lib/git/ignore and /sys/lib/git/ignore are
+ * skipped by worktree operations.  A pattern matches the path
+ * itself and anything below it.
+ */
+int
+pathignored(char *path)
+{
+	int i, n;
+	char *p;
+
+	if(!ignloaded){
+		ignloaded = 1;
+		if((p = getenv("home")) != nil){
+			p = smprint("%s/lib/git/ignore", p);
+			if(p == nil)
+				sysfatal("smprint: %r");
+			loadignfile(p);
+			free(p);
+		}
+		loadignfile("/sys/lib/git/ignore");
+	}
+	p = path;
+	while(p[0] == '.' && p[1] == '/')
+		p += 2;
+	while(*p == '/')
+		p++;
+	for(i = 0; i < nignpat; i++){
+		n = strlen(ignpat[i]);
+		if(strncmp(p, ignpat[i], n) == 0 && (p[n] == '\0' || p[n] == '/'))
+			return 1;
+	}
+	return 0;
+}
+
 int
 swapsuffix(char *dst, int dstsz, char *base, char *oldsuf, char *suf)
 {

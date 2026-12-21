@@ -54,8 +54,8 @@ if not if(~ $#newbr 0)
 if not
 	base=`{git/query HEAD} || exit 'bad ref'
 
-modified=`$nl{git/query -c HEAD $base | grep '^[^-]' | subst '^..'}
-deleted=`$nl{git/query -c HEAD $base | grep '^-' | subst '^..'}
+modified=`$nl{git/query -c HEAD $base | grep '^[^-]' | subst '^..' | filterignore}
+deleted=`$nl{git/query -c HEAD $base | grep '^-' | subst '^..' | filterignore}
 
 # if we remove the current branch without switching, bad things happen
 if(~ $remove 1 && ~ $origbranch $new)

@@ -230,6 +230,10 @@ loadent(char *dir, Dir *d, int fullpath)
 		sysfatal("smprint: %r");
 
 	cleanname(path);
+	if(!intree && pathignored(path)){
+		free(path);
+		return;
+	}
 	if(!intree && (printflg & Uflg) == 0 && !indexed(path, d->qid.type & QTDIR)){
 		free(path);
 		return;
@@ -261,6 +265,8 @@ loadwdir(char *path)
 	d = nil;
 	e = nil;
 	cleanname(path);
+	if(!intree && pathignored(path))
+		return;
 	if(!intree
 	&& strncmp(path, ".git", 4) == 0
 	&& (path[4] == '/' || path[4] == 0))
@@ -533,6 +539,12 @@ Stale:
 	i = 0;
 	j = 0;
 	while(i < nidx || j < nwdir){
+		while(i < nidx && pathignored(idx[i].path))
+			i++;
+		while(j < nwdir && pathignored(wdir[j].path))
+			j++;
+		if(i >= nidx && j >= nwdir)
+			break;
 		/* find the last entry we tracked for a path */
 		while(i+1 < nidx && strcmp(idx[i].path, idx[i+1].path) == 0){
 			staleidx = 1;

@@ -1,0 +1,73 @@
+#!/bin/rc
+
+. ./util.rc
+
+wrkdir=`{pwd}
+rm -fr scratch
+mkdir -p scratch/upstream
+
+ignoredir=/tmp/gitignore.$pid
+mkdir -p $ignoredir
+> $ignoredir/sysignore
+bind $ignoredir/sysignore /sys/lib/git/ignore
+
+echo @@ setup @@
+@{
+	rfork ne
+	cd scratch/upstream
+	q git/init
+	mkdir -p ignoreddir .github
+	echo keep > keep
+	echo throwaway > ignoredfile
+	echo nested > ignoreddir/file
+	echo ci > .github/workflow
+	q git/add keep ignoredfile ignoreddir .github
+	q git/commit -m initial .
+	q git/branch -n other
+	q git/branch front
+	echo changed > keep
+	echo changed > ignoredfile
+	echo ci2 > .github/workflow
+	q git/commit -m second .
+}
+
+echo @@ ignore in worktree @@
+home=$ignoredir/home
+mkdir -p $home/lib/git
+echo ignoredfile > $home/lib/git/ignore
+echo ignoreddir >> $home/lib/git/ignore
+echo .github > $ignoredir/sysignore
+
+@{
+	rfork ne
+	cd scratch
+	q git/clone $wrkdir/scratch/upstream downstream
+	cd downstream
+	git/fs
+
+	~ `{cat keep} changed || die 'clone content'
+	! test -e ignoredfile || die 'clone checked out ignoredfile'
+	! test -e ignoreddir || die 'clone checked out ignoreddir'
+	! test -e .github || die 'clone checked out .github'
+	git/walk -q || die 'clone worktree dirty'
+
+	echo local > ignoredfile
+	git/walk -q || die 'existing ignored file reported'
+	rm -f ignoredfile
+
+	q git/branch -n -b remotes/origin/other other
+	~ `{cat keep} keep || die 'branch content'
+	! test -e ignoredfile || die 'branch created ignoredfile'
+	! test -e ignoreddir || die 'branch created ignoreddir'
+	! test -e .github || die 'branch created .github'
+	git/walk -q || die 'branch worktree dirty'
+
+	q git/revert .
+	! test -e ignoredfile || die 'revert restored ignoredfile'
+	! test -e ignoreddir || die 'revert restored ignoreddir'
+	! test -e .github || die 'revert restored .github'
+	git/walk -q || die 'revert worktree dirty'
+}
+
+rm -fr $ignoredir
+exit ''
