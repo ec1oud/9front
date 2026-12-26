@@ -78,6 +78,7 @@ extern KMap *kmap(Page*);
 extern void kunmap(KMap*);
 extern uintptr mmukmap(uintptr, uintptr, usize);
 extern void kmapram(void);
+extern uvlong physmapend(void);
 extern void kmapuc(void);
 extern void* vmap(uvlong, vlong);
 extern void vunmap(void*, vlong);

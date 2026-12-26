@@ -21,6 +21,12 @@ extern u64int *sv48, *pGiB;
 
 uintptr	bootsatp;	/* kmapram's satp, for cpumain (l.s) */
 
+uvlong
+physmapend(void)
+{
+	return 0;
+}
+
 /* the kernel's area from VDRAM, then the RAM banks */
 static uintptr ramlo[1+nelem(conf.mem)], ramhi[1+nelem(conf.mem)];
 static int nram;

@@ -69,7 +69,7 @@ static void
 setuzero(void)
 {
 	Confmem *cm;
-	uvlong top, min;
+	uvlong top, min, mapend;
 	char *p;
 
 	min = 4ULL*GiB;
@@ -79,6 +79,8 @@ setuzero(void)
 	for(cm = conf.mem; cm < &conf.mem[nelem(conf.mem)]; cm++)
 		if(cm->limit > top)
 			top = cm->limit;
+	if((mapend = physmapend()) > top)
+		top = mapend;
 	if(p = getconf("*uzero"))
 		top = strtoull(p, 0, 0);
 	if(top < min)

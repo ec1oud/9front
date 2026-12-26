@@ -16,6 +16,35 @@ enum {
 
 extern u64int *sv57, *sv48, *sv39, *pGiB;
 
+/*
+ * K3 PCIe port A's AXI slave window (DEV) sits above RAM in the SoC
+ * address map.  PCIe config, iATU and BAR accesses are all decoded
+ * there, so the kernel must identity-map it as IO and keep user space
+ * above it.
+ */
+#define	K3PCIEDEVBASE	0x1100000000ULL
+#define	K3PCIEDEVEND	0x1180000000ULL
+
+static int
+k3pcie(void)
+{
+	Dtbnode *n;
+
+	if(!dtbsocmatch("spacemit,k3"))
+		return 0;
+	n = dtbfind("spacemit,k1-pcie", 0x80000000);
+	return n != nil && n->ok;
+}
+
+/* end of physical IO windows that must be mapped below UZERO */
+uvlong
+physmapend(void)
+{
+	if(k3pcie())
+		return K3PCIEDEVEND;
+	return 0;
+}
+
 void
 mmu1init(void)
 {
@@ -49,14 +78,17 @@ void
 kmapram(void)
 {
 	u64int i, pa;
+	int k3pci;
 
 	sv57[0] = ((((u64int)sv48)>>2)) | 1;
 	sv48[0] = ((((u64int)sv39)>>2)) | 1;
+	k3pci = k3pcie();
 	for(i = 0; i < UZERO/PGLSZ(2); i++){
 		pa = i*PGLSZ(2);
 		if(ramslot(pa))
 			sv39[i] = PA2PTE(pa) | 0xcf;
-		else if(i < 6)
+		else if(i < 6 || (k3pci && pa >= K3PCIEDEVBASE
+		&& pa < K3PCIEDEVEND))
 			sv39[i] = PA2PTE(pa) | 0xc7 | PTEIO;	/* no PTEEXEC */
 	}
 	kmapuc();
