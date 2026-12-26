@@ -445,7 +445,8 @@ reset(Hci *hp)
 	print("usbxhciotg: reset called\n");
 
 	/* 1. VBUS and this port's own DWC3 clock/reset */
-	vbusinit();
+	if(dtbmodelmatch("AIBOX"))
+		vbusinit();
 	apmureg = vmap(Apmubase, Apmulen);
 	if(apmureg == nil){
 		print("usbxhciotg: vmap apmu failed\n");
