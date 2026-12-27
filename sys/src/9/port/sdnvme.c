@@ -114,7 +114,14 @@ qfillp(SQ *sq, WS *ws, u32int opc, u32int nsid, u64int pa, u64int *pas, ulong le
 	Ctlr *ctlr;
 
 	ctlr = sq->ctlr;
-	e = &sq->base[((cid = sq->tail++) & sq->mask)<<4];
+	/*
+	 * Use the queue slot as the command id.  The ZHITAI drive returns
+	 * Invalid Field for a command id of 0xffff, which an unbounded
+	 * counter reaches every 65536 commands.  The waiter lookup already
+	 * masks the id with sq->mask, so the slot works just as well.
+	 */
+	cid = sq->tail++ & sq->mask;
+	e = &sq->base[cid<<4];
 	e[0] = opc | cid<<16;
 	e[1] = nsid;
 	e[2] = 0;
@@ -155,6 +162,12 @@ qfillp(SQ *sq, WS *ws, u32int opc, u32int nsid, u64int pa, u64int *pas, ulong le
 	}
 	e[8] = q;
 	e[9] = q>>32;
+	e[10] = 0;
+	e[11] = 0;
+	e[12] = 0;
+	e[13] = 0;
+	e[14] = 0;
+	e[15] = 0;
 	return e;
 }
 
@@ -176,8 +189,7 @@ qcmd(WS *ws, Ctlr *ctlr, int adm, u32int opc, u32int nsid, void *data, ulong len
 	Retry:
 		splhi();
 		sq = &ctlr->sq[1+(m->machno % ctlr->nsq)];
-		if(conf.nmach > ctlr->nsq)
-			lock(sq);
+		lock(sq);
 	} else {
 		qlock(ctlr);
 		sq = &ctlr->sq[0];
@@ -188,8 +200,8 @@ qcmd(WS *ws, Ctlr *ctlr, int adm, u32int opc, u32int nsid, void *data, ulong len
 	while(*ws->link != nil){
 		/* should be very rare */
 		if(!adm){
-			if(conf.nmach > ctlr->nsq)
-				unlock(sq);
+			unlock(sq);
+			spllo();
 			sched();
 			goto Retry;
 		}
@@ -207,14 +219,13 @@ qcmdv(WS *ws, Ctlr *ctlr, u32int opc, u32int nsid, u64int pa, u64int *pas, ulong
 Retry:
 	splhi();
 	sq = &ctlr->sq[1+(m->machno % ctlr->nsq)];
-	if(conf.nmach > ctlr->nsq)
-		lock(sq);
+	lock(sq);
 	ws->sleep = &up->sleep;
 	ws->queue = sq;
 	ws->link = &sq->wait[sq->tail & sq->mask];
 	while(*ws->link != nil){
-		if(conf.nmach > ctlr->nsq)
-			unlock(sq);
+		unlock(sq);
+		spllo();
 		sched();
 		goto Retry;
 	}
@@ -243,7 +254,7 @@ nvmeintr(Ureg *, void *arg)
 		phaseshift = 16 - cq->shift;
 		for(;;){
 			e = &cq->base[(cq->head & cq->mask)<<2];
-			dmaflush(0, e, 32);
+			dmaflush(0, e, 16);
 			if(((e[3] ^ (cq->head << phaseshift)) & 0x10000) == 0)
 				break;
 
@@ -258,6 +269,7 @@ nvmeintr(Ureg *, void *arg)
 				Rendez *z = ws->sleep;
 				ws->cdw0 = e[0];
 				ws->status = e[3]>>17;
+				coherence();
 				*wp = nil;
 				wakeup(z);
 			}
@@ -272,7 +284,12 @@ static int
 wdone(void *arg)
 {
 	WS *ws = arg;
-	return *ws->link != ws;
+	int done;
+
+	done = *ws->link != ws;
+	if(done)
+		coherence();
+	return done;
 }
 
 static void
@@ -343,8 +360,7 @@ wcmd(WS *ws, u32int *e)
 	qring(sq);
 	if(sq > ctlr->sq) {
 		assert(sq == &ctlr->sq[1+(m->machno % ctlr->nsq)]);
-		if(conf.nmach > ctlr->nsq)
-			unlock(sq);
+		unlock(sq);
 		spllo();
 	} else
 		qunlock(sq->ctlr);
@@ -358,6 +374,18 @@ checkstatus(u32int status, char *info)
 		return;
 	snprint(up->genbuf, sizeof(up->genbuf), "%s: status %ux", info, status);
 	error(up->genbuf);
+}
+
+static void
+nvmeerr(SDunit *u, int write, u32int nsid, uvlong lba, u32int nlb,
+	ulong len, u64int pa, u32int dsm, u32int status, u32int cdw0)
+{
+	Ctlr *ctlr = u->dev->ctlr;
+
+	print("nvme: %s nsid %ux lba %llux nlb %ux len %lud pa %#llux "
+		"dsm %ux mps %ux secsize %lud status %ux cdw0 %ux\n",
+		write ? "write" : "read", nsid, lba, nlb, len,
+		(uvlong)pa, dsm, ctlr->mps, u->secsize, status, cdw0);
 }
 
 static long
@@ -467,8 +495,14 @@ nvmebio(SDunit *u, int lun, int write, void *a, long count, uvlong lba)
 				ws[i].prp = nil;
 			}
 		}
-		for(i = 0; i < nb; i++)
+		for(i = 0; i < nb; i++){
+			if(sts[i] != 0)
+				nvmeerr(u, write, nsid, blba[i], bn[i], bn[i]*s,
+					PCIWADDR(bp[i]),
+					(blba[i] + bn[i] < endlba)<<6,
+					sts[i], ws[i].cdw0);
 			checkstatus(sts[i], write ? "write" : "read");
+		}
 	}
 	if(!write){
 		dmaflush(0, a, p - (uchar*)a);
@@ -546,6 +580,9 @@ nvmebiov(SDunit *u, int lun, int write, uvlong *pa, int npa, int off,
 		if(!write)
 			for(i = 0; i <= pages; i++)
 				dmaflush(0, KADDR((uintptr)pa[pi+i]), BY2PG);
+		if(st != 0)
+			nvmeerr(u, write, nsid, l, n, len, pa0,
+				(l + n < endlba)<<6, st, ws.cdw0);
 		checkstatus(st, write ? "write" : "read");
 
 		l += n;
@@ -740,6 +777,7 @@ cqalloc(Ctlr *ctlr, CQ *cq, u32int lgsize)
 	if((cq->base = mallocalign(1<<lgsize, ctlr->mps, 0, 0)) == nil)
 		error(Enomem);
 	memset(cq->base, 0, 1<<lgsize);
+	dmaflush(1, cq->base, 1<<lgsize);
 	return cq->base;
 }
 
@@ -755,6 +793,7 @@ sqalloc(Ctlr *ctlr, SQ *sq, u32int lgsize)
 	if((sq->wait = mallocz(sizeof(WS*)*(sq->mask+1), 1)) == nil)
 		error(Enomem);
 	memset(sq->base, 0, 1<<lgsize);
+	dmaflush(1, sq->base, 1<<lgsize);
 	return sq->base;
 }
 
@@ -943,12 +982,10 @@ nvmeenable(SDev *sd)
 	}
 	
 	pa = PCIWADDR(cqalloc(ctlr, &ctlr->cq[0], ctlr->mpsshift));
-	dmaflush(1, ctlr->cq[0].base, 1<<ctlr->mpsshift);
 	ctlr->reg[ACQBase0] = pa;
 	ctlr->reg[ACQBase1] = pa>>32;
 
 	pa = PCIWADDR(sqalloc(ctlr, &ctlr->sq[0], ctlr->mpsshift));
-	dmaflush(1, ctlr->sq[0].base, 1<<ctlr->mpsshift);
 	ctlr->reg[ASQBase0] = pa;
 	ctlr->reg[ASQBase1] = pa>>32;
 
@@ -988,7 +1025,6 @@ nvmepnpctlrs(void)
 {
 	Ctlr *ctlr, *h, *t;
 	Pcidev *p;
-	int i;
 
 	h = t = nil;
 	for(p = nil; p = pcimatch(p, 0, 0);){
@@ -1028,13 +1064,15 @@ nvmepnpctlrs(void)
 			goto Bad;
 		}
 
-		/* use 64K page size when possible */
+		/*
+		 * Use the minimum page size, as Linux and U-Boot do.
+		 * This is what MDTS is expressed in, it matches the
+		 * host's page size so biopages can be used, and it
+		 * avoids relying on larger controller page sizes
+		 * that have never been exercised.
+		 */
 		ctlr->dstrd = (ctlr->cap >> 32) & 15;
-		for(i = (ctlr->cap >> 48) & 15; i < ((ctlr->cap >> 52) & 15); i++){
-			if(i >= 16-12)	/* 64K */
-				break;
-		}
-		ctlr->mpsshift = i+12;
+		ctlr->mpsshift = 12 + ((ctlr->cap >> 48) & 15);
 		ctlr->mps = 1 << ctlr->mpsshift;
 		ctlr->maxxfer = 2*ctlr->mps;
 
