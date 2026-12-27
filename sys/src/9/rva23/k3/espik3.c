@@ -157,7 +157,7 @@ enum {
 };
 
 static u32int *espi;	/* controller CSRs */
-static u32int *ecwin;	/* EC shared-memory window */
+static uchar *ecwin;	/* byte-addressed EC shared-memory window */
 static QLock eclk;
 
 /* a register write has to be ordered against what follows it */
@@ -219,7 +219,7 @@ sum8(uchar *p, int n)
  * Low-level DN_TXHDR byte access and common-command issuing.
  * K3 UM 14.9.4.3 register layout, packing formula fact-confirmed
  * against the extracted driver: for header byte index i (0..7),
- * it lives at DN_TXHDR_0 + (((i+1) & ~3)*1), byte-shift ((i+1)&3)*8.
+ * it lives at word (i+1)>>2 from DN_TXHDR_0, byte-shift ((i+1)&3)*8.
  * (index0..2 pack into DN_TXHDR_0 bits[15:8..31:24], index3..6 into
  * DN_TXHDR_1, index7 into DN_TXHDR_2[7:0] -- matches the K3 UM's
  * register tables exactly once you work the arithmetic through.)
@@ -230,7 +230,7 @@ txhdrwr(int idx, uchar v)
 	int reg, shift;
 	ulong d;
 
-	reg = DnTxHdr0 + ((idx+1) & ~3);
+	reg = DnTxHdr0 + ((idx+1) >> 2);
 	shift = ((idx+1) & 3) * 8;
 	d = espi[reg];
 	d &= ~(0xFFul << shift);
@@ -243,7 +243,7 @@ txhdrrd(int idx)
 {
 	int reg, shift;
 
-	reg = DnTxHdr0 + ((idx+1) & ~3);
+	reg = DnTxHdr0 + ((idx+1) >> 2);
 	shift = ((idx+1) & 3) * 8;
 	return (espi[reg] >> shift) & 0xFF;
 }
@@ -469,7 +469,8 @@ espiinit(void)
 	espi = vmap(EspiPhys, EspiSize);
 	ecwin = vmap(EcWinPhys, EcWinSize);
 	if(espi == nil || ecwin == nil){
-		espi = ecwin = nil;
+		espi = nil;
+		ecwin = nil;
 		return -1;
 	}
 
