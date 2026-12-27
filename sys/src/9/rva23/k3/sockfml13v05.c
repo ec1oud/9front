@@ -33,4 +33,5 @@ Socmod sockfml13v05 = {
 	"fml13v05",
 	"deepcomputing,fml13v05",
 	fml13v05init,
+	k3wdtreset,
 };

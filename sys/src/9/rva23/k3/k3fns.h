@@ -2,6 +2,7 @@
 extern void k3init(void);
 extern void gpiok3init(void);
 extern void k3thermalinit(void);
+extern void k3wdtreset(void);
 
 /* eSPI and cros_ec host commands, brought up on first use */
 extern int k3espiready(void);

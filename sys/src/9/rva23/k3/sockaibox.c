@@ -23,25 +23,6 @@ enum {
 	Usbphy5v	= 53,		/* usb30_phy_5v, USB3 PHY supply */
 	Usb30hostpwr	= 77,		/* vcc5v0_usb30_host, port VBUS */
 	Usb30host1pwr	= 78,		/* vcc5v0_usb30_host1, port VBUS */
-
-	WdtPhys		= 0xD4014000ull,
-	WdtSize		= 0x1000,
-	MpmuPhys	= 0xD4050000ull,
-	MpmuSize	= 0x2000,
-
-	WdtFar		= 0x0B0,		/* unlock */
-	WdtSar		= 0x0B4,
-	WdtWmer		= 0x0B8,
-	WdtWmr		= 0x0BC,
-	WdtWsr		= 0x0C0,
-	WdtWcr		= 0x0C8,
-
-	MpmuWdtpcr	= 0x0200,
-	 MpmuWdtBusClk	= 1<<0,
-	 MpmuWdtClk	= 1<<1,
-	 MpmuWdtRst	= 1<<2,		/* 1 = held in reset */
-	MpmuAprr	= 0x1020,
-	 AprrWdtr	= 1<<4,		/* pass the watchdog reset to the SoC */
 };
 
 /*
@@ -83,58 +64,11 @@ aiboxpoweroff(void)
 	delay(3000);
 }
 
-static void
-wdtreg(uchar *w, int off, ulong v)
-{
-	*(ulong*)(w + WdtFar) = 0xbaba;
-	*(ulong*)(w + WdtSar) = 0xeb10;
-	*(ulong*)(w + off) = v;
-	coherence();
-	(void)*(ulong*)(w + off);
-}
-
-/*
- * Reset through the watchdog: SBI SRST is not implemented here.  The
- * watchdog's clocks and reset live in MPMU_WDTPCR; arm a one-tick
- * timeout and enable its reset output.
- */
-static void
-aiboxreset(void)
-{
-	uchar *wdt, *mpmu;
-	ulong v;
-
-	wdt = vmap(WdtPhys, WdtSize);
-	mpmu = vmap(MpmuPhys, MpmuSize);
-	if(wdt == nil || mpmu == nil){
-		print("aibox: cannot map watchdog\n");
-		return;
-	}
-
-	v = *(ulong*)(mpmu + MpmuWdtpcr);
-	v &= ~MpmuWdtRst;
-	v |= MpmuWdtBusClk|MpmuWdtClk;
-	*(ulong*)(mpmu + MpmuWdtpcr) = v;
-	coherence();
-
-	print("aibox: watchdog reset\n");
-	wdtreg(wdt, WdtWsr, 0);
-	wdtreg(wdt, WdtWmr, 1);
-	wdtreg(wdt, WdtWmer, 3);
-	wdtreg(wdt, WdtWcr, 1);
-	v = *(ulong*)(mpmu + MpmuAprr);
-	*(ulong*)(mpmu + MpmuAprr) = v | AprrWdtr;
-	coherence();
-
-	delay(5000);
-	print("aibox: watchdog reset did not fire\n");
-}
-
 Socmod sockaibox = {
 	"aibox-k3",
 	"spacemit,k3-com260",
 	aiboxinit,
-	aiboxreset,
+	k3wdtreset,
 	aiboxpoweroff,
 	"AIBOX",
 };
