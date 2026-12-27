@@ -18,6 +18,9 @@ extern uvlong dpuk3fbaddr(int, int, int);
 extern void* dpuk3fbkaddr(void);
 extern void dpuk3com260(void);
 
+/* eDP0 framebuffer: FML13V05 laptop panel */
+extern void dpuk3edp0(void);
+
 /*
  * Framebuffer reservation (dpuk3fbaddr).  3840x2160 XRGB8888 needs
  * ~31.6MiB; reserve enough for the largest mode the DPU can scan out,

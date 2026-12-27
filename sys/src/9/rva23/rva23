@@ -65,6 +65,7 @@ misc
 	sockpicoitx	espik3 espik3fan screenpicoitx
 	sockaibox	i2ck3fan
 	sockcom260	i2ck3fan screencom260 screenpicoitx
+	sockfml13v05	screenedp0 screenpicoitx
 	sock3	gpiok3 k3thermal
 	socvirt
 #	gic
