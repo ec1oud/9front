@@ -183,6 +183,15 @@ enable or disable the use of DPMS blanking
 (see
 .IR mouse (3)).
 .TP
+.BI brightness " n"
+Set the light of a built-in panel to
+.I n
+percent, from 1 to 100, where the display driver supports it.
+Reading
+.B vgactl
+reports the current brightness as
+.BR "brightness n" .
+.TP
 .BI linear " size align"
 Use a linear screen aperture of size
 .I size

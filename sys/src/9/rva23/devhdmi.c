@@ -1,10 +1,11 @@
 /*
  * #v: the display, in the shape the pc's aux/vga and scripts expect.
  *
- *	#v/vgactl	read: type, size, mode, blank, frames
+ *	#v/vgactl	read: type, size, mode, blank, frames, brightness
  *			write: size <w>x<h>x<d> [chan]	a mode from the EDID
  *			       mode <w> <h> <kHz> <hfp> <hs> <hbp> <vfp> <vs> <vbp>
  *			       blank on|off
+ *			       brightness <percent>
  *			       tilt none|left|inverted|right
  *			       drawinit		accepted, nothing to do
  *	#v/edid		the monitor's EDID block, if it could be read
@@ -46,6 +47,7 @@ enum {
 	CMsize,
 	CMmode,
 	CMblank,
+	CMbrightness,
 	CMdrawinit,
 	CMtilt,
 };
@@ -54,6 +56,7 @@ static Cmdtab vgactlmsg[] = {
 	CMsize,		"size",		0,
 	CMmode,		"mode",		0,
 	CMblank,	"blank",	2,
+	CMbrightness,	"brightness",	2,
 	CMdrawinit,	"drawinit",	1,
 	CMtilt,		"tilt",		2,
 };
@@ -174,6 +177,8 @@ vgaread(Chan *c, void *a, long n, vlong off)
 		p = seprint(p, e, "tilt %s\n", tiltstr[screentilt()]);
 		if(screenops->blanked != nil)
 			p = seprint(p, e, "blank %s\n", screenops->blanked()? "on": "off");
+		if(screenops->brightness != nil)
+			p = seprint(p, e, "brightness %d\n", screenops->brightness(0));
 		if(screenops->frames != nil)
 			p = seprint(p, e, "frames %lud\n", screenops->frames());
 		p = seprint(p, e, "softscreen on\n");
@@ -210,6 +215,7 @@ vgawrite(Chan *c, void *a, long n, vlong)
 	Mode m, list[16];
 	char *p;
 	int i, w, h, nm;
+	ulong z;
 
 	if((ulong)c->qid.path != Qvgactl)
 		error(Eperm);
@@ -258,6 +264,14 @@ vgawrite(Chan *c, void *a, long n, vlong)
 			screenops->blank(0);
 		else
 			error(Ebadarg);
+		break;
+	case CMbrightness:
+		if(screenops->brightness == nil)
+			error("no brightness control");
+		z = strtoul(cb->f[1], &p, 0);
+		if(*p || z < 1 || z > 100)
+			error(Ebadarg);
+		screenops->brightness(z);
 		break;
 	case CMdrawinit:
 		break;

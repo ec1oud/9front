@@ -1881,6 +1881,7 @@ static Screenops k3ops = {
 	nil,
 	nil,
 	nil,
+	nil,
 };
 
 static void

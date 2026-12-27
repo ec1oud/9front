@@ -197,7 +197,7 @@ enum {
 	 PwmSd		= 1<<6,
 	PwmClk		= 12800000,
 	PwmPeriodNs	= 20000,
-	PwmDuty		= 161,	/* brightness-levels[128] of 255 */
+	BrightDefault	= 63,	/* DTB default level 128: 161 of 255 */
 };
 
 /* DP/eDP controller registers, all relative to DpBase */
@@ -626,12 +626,43 @@ edp0pads(void)
 	edp0pad(PinEnable, 0, PadDrive25mA, 0);
 }
 
+static int	backlightpct;
+static int	backlightok;
+
+static int
+edp0pwm(int pct)
+{
+	u32int *pwm;
+	uvlong cycles;
+	ulong prescale, pv, dc;
+
+	pwm = vmap(PwmPhys, PwmSize);
+	if(pwm == nil){
+		print("dpuk3edp0: vmap pwm failed\n");
+		return -1;
+	}
+	cycles = (uvlong)PwmClk * PwmPeriodNs / 1000000000ULL;
+	if(cycles < 1)
+		cycles = 1;
+	prescale = (cycles - 1) / 1024;
+	pv = cycles / (prescale + 1) - 1;
+	dc = (pv + 1) * pct / 100;
+	pwm[PwmCr/4] = (u32int)(prescale | PwmSd);
+	pwm[PwmDcr/4] = (u32int)dc;
+	pwm[PwmPcr/4] = (u32int)pv;
+	coherence();
+	vunmap(pwm, PwmSize);
+	if(!backlightok)
+		print("dpuk3edp0: pwm cycles %llud pv %lud dc %lud\n", cycles, pv, dc);
+	backlightpct = pct;
+	backlightok = 1;
+	return 0;
+}
+
 static void
 edp0backlight(void)
 {
-	u32int *apbc, *pwm, v;
-	uvlong cycles;
-	ulong prescale, pv, dc;
+	u32int *apbc, v;
 
 	apbc = vmap(ApbcPhys, ApbcSize);
 	if(apbc == nil){
@@ -645,24 +676,17 @@ edp0backlight(void)
 	coherence();
 	vunmap(apbc, ApbcSize);
 	delay(1);
+	edp0pwm(BrightDefault);
+}
 
-	pwm = vmap(PwmPhys, PwmSize);
-	if(pwm == nil){
-		print("dpuk3edp0: vmap pwm failed\n");
-		return;
-	}
-	cycles = (uvlong)PwmClk * PwmPeriodNs / 1000000000ULL;
-	if(cycles < 1)
-		cycles = 1;
-	prescale = (cycles - 1) / 1024;
-	pv = cycles / (prescale + 1) - 1;
-	dc = (pv + 1) * PwmDuty / 255;
-	pwm[PwmCr/4] = (u32int)(prescale | PwmSd);
-	pwm[PwmDcr/4] = (u32int)dc;
-	pwm[PwmPcr/4] = (u32int)pv;
-	coherence();
-	vunmap(pwm, PwmSize);
-	print("dpuk3edp0: pwm cycles %llud pv %lud dc %lud\n", cycles, pv, dc);
+static int
+edp0brightness(int pct)
+{
+	if(!backlightok)
+		return 0;
+	if(pct > 0)
+		edp0pwm(pct);
+	return backlightpct;
 }
 
 static void
@@ -1639,6 +1663,7 @@ static Screenops k3ops = {
 	nil,
 	nil,
 	nil,
+	edp0brightness,
 };
 
 static void

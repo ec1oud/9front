@@ -30,6 +30,7 @@ struct Screenops
 	ulong	(*frames)(void);
 	int	(*blanked)(void);
 	void	(*blank)(int);
+	int	(*brightness)(int);	/* panel light, percent: set if > 0; returns it */
 };
 
 extern Screenops *screenops;

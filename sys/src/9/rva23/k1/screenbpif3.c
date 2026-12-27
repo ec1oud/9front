@@ -210,6 +210,7 @@ static Screenops k1ops = {
 	hdmiframes,
 	hdmiblanked,
 	hdmiblank,
+	nil,
 };
 
 void
