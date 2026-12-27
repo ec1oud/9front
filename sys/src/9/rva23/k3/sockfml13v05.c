@@ -26,6 +26,7 @@ fml13v05init(void)
 	k3init();
 	gpionames(fml13v05pins, nelem(fml13v05pins));
 	dpuk3edp0();
+	k3kbdinit();
 }
 
 Socmod sockfml13v05 = {

@@ -8,6 +8,7 @@ extern int k3espiready(void);
 extern int k3eccmd(int cmd, int ver, void *tx, int txlen, void *rx, int rxlen);
 extern int k3ecmemmapread(int off, void *buf, int n);
 extern void k3ecfaninit(void);
+extern void k3kbdinit(void);
 
 /* CTF2301 fan controller of the CoM260 family, over i2c */
 extern void i2ck3faninit(void);
