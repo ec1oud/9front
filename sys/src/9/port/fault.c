@@ -5,6 +5,9 @@
 #include	"fns.h"
 #include	"../port/error.h"
 
+/* machine specific user virtual to physical translation */
+uvlong (*userpa)(void*, int) = nil;
+
 _Noreturn static void
 faulterror(char *s, Chan *c)
 {

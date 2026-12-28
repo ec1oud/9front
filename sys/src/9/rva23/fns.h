@@ -255,7 +255,7 @@ u64int rsatp(void);
 u64int rseed(void);
 void *usertokernel(void *v);
 u64int *userpte(void *v);
-uvlong userpa(void *v, int wr);
+uvlong rvauserpa(void *v, int wr);
 void flushalltlb(void);
 void flushvatlb(uintptr);
 

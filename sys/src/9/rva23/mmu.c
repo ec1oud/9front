@@ -243,7 +243,7 @@ usertokernel(void *v)
  * or lacks the access the DMA needs (wr means the device will write it).
  */
 uvlong
-userpa(void *v, int wr)
+rvauserpa(void *v, int wr)
 {
 	uintptr *pte;
 

@@ -48,6 +48,7 @@ physmapend(void)
 void
 mmu1init(void)
 {
+	userpa = rvauserpa;
 	m->mmutop = mallocalign(L1TOPSIZE, BY2PG, 0, 0);
 	if(m->mmutop == nil)
 		panic("mmu1init: no memory for mmutop");

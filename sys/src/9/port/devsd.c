@@ -867,7 +867,8 @@ sdbio(Chan* c, int write, char* a, long len, uvlong off)
 	 * swapped out that could move the pages under the DMA.
 	 */
 	if(!hard && len >= 128*1024 && len%unit->secsize == 0
-	&& swapimage == nil && unit->dev->ifc->biopages != nil){
+	&& swapimage == nil && unit->dev->ifc->biopages != nil
+	&& userpa != nil){
 		off0 = (uintptr)a & (BY2PG-1);
 		npa = (off0 + len + BY2PG - 1)/BY2PG;
 		if((pa = malloc(npa*sizeof(uvlong))) != nil){
@@ -884,7 +885,7 @@ sdbio(Chan* c, int write, char* a, long len, uvlong off)
 				va = (uchar*)((uintptr)a & -BY2PG) +
 					(ulong)i*BY2PG;
 				(void)*(volatile uchar*)va;	/* fault it in */
-				if((pa[i] = userpa(va, !write)) == (uvlong)-1)
+				if((pa[i] = (*userpa)(va, !write)) == (uvlong)-1)
 					break;
 			}
 			if(i == npa)
