@@ -225,6 +225,58 @@ i8042auxcmd(int cmd)
 }
 
 /*
+ * Send an aux command and collect its n-byte reply after the ACK.
+ */
+int
+i8042auxreply(int cmd, uchar *buf, int n)
+{
+	int c, i, r, tries;
+
+	c = 0;
+	cmd &= 0xFF;
+	if(nokbd)
+		return -1;
+
+	ilock(&i8042lock);
+	for(tries = 0; tries < 3; tries++){
+		if(outcmd(0xD4, cmd) < 0)
+			break;
+		if((c = indata()) < 0)
+			break;
+		if(c == 0xFA)
+			break;
+		if(c != 0xFE && c != 0)
+			break;
+	}
+	r = -1;
+	if(c == 0xFA){
+		for(i = 0; i < n; i++){
+			if((c = indata()) < 0)
+				break;
+			buf[i] = c;
+		}
+		if(i == n)
+			r = 0;
+	}
+	iunlock(&i8042lock);
+
+	if(r < 0)
+		print("i8042: %2.2x reply failed (last %2.2x, pc=%#p)\n",
+			cmd, c, getcallerpc(&cmd));
+	return r;
+}
+
+void
+i8042auxflush(void)
+{
+	if(nokbd)
+		return;
+	ilock(&i8042lock);
+	flushdata();
+	iunlock(&i8042lock);
+}
+
+/*
  * set keyboard's leds for lock states (scroll, numeric, caps).
  *
  * at least one keyboard (from Qtronics) also sets its numeric-lock

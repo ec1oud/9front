@@ -60,6 +60,7 @@ enum
 	CMserial,
 	CMtouchpad,
 	CMsynaptic,
+	CMalps,
 };
 
 static Cmdtab mousectlmsg[] =
@@ -75,6 +76,7 @@ static Cmdtab mousectlmsg[] =
 	CMserial,		"serial",		0,
 	CMtouchpad,		"touchpad",		2,
 	CMsynaptic,		"synaptic",		1,
+	CMalps,			"alps",			1,
 };
 
 /*
@@ -364,6 +366,21 @@ synmouseputc(int c, int shift)
 	prevy = y;
 }
 
+static void
+alpsmouseputc(int c, int shift)
+{
+	static uchar msg[6];
+	static int nb;
+
+	USED(shift);
+	msg[nb++] = c & 0xff;
+	if(nb < 6)
+		return;
+	nb = 0;
+	if(mouserawputc(msg, 6))
+		return;
+}
+
 /*
  *  set up a ps2 mouse
  */
@@ -519,6 +536,226 @@ setabs(void)
 	i8042auxcmd(0x14);
 }
 
+static int
+alpsrate(int r)
+{
+	if(i8042auxcmd(0xF3) < 0)
+		return -1;
+	return i8042auxcmd(r);
+}
+
+static int
+alpsres(int r)
+{
+	if(i8042auxcmd(0xE8) < 0)
+		return -1;
+	return i8042auxcmd(r);
+}
+
+/* ALPS v3/v7 nibble command encoding */
+static int
+alpsnib(int n)
+{
+	uchar buf[1];
+
+	switch(n){
+	case 0:	return i8042auxcmd(0xF0);
+	case 1:	return i8042auxcmd(0xF6);
+	case 2:	return i8042auxcmd(0xE7);
+	case 3:	return alpsrate(0x0a);
+	case 4:	return alpsrate(0x14);
+	case 5:	return alpsrate(0x28);
+	case 6:	return alpsrate(0x3c);
+	case 7:	return alpsrate(0x50);
+	case 8:	return alpsrate(0x64);
+	case 9:	return alpsrate(0xc8);
+	case 0xa:	return i8042auxreply(0xF2, buf, 1);
+	case 0xb:	return alpsres(0);
+	case 0xc:	return alpsres(1);
+	case 0xd:	return alpsres(2);
+	case 0xe:	return alpsres(3);
+	case 0xf:	return i8042auxcmd(0xE6);
+	}
+	return -1;
+}
+
+static int
+alpsrpt(int cmd, uchar *p)
+{
+	int i;
+
+	if(alpsres(0) < 0)
+		return -1;
+	for(i = 0; i < 3; i++)
+		if(i8042auxcmd(cmd) < 0)
+			return -1;
+	return i8042auxreply(0xE9, p, 3);
+}
+
+static int
+alpsleave(void)
+{
+	return i8042auxcmd(0xEA);
+}
+
+static int
+alpsenter(void)
+{
+	uchar p[3];
+	int i;
+
+	for(i = 0; i < 3; i++)
+		if(i8042auxcmd(0xEC) < 0)
+			return -1;
+	if(i8042auxreply(0xE9, p, 3) < 0)
+		return -1;
+	if(p[0] == 0x73)
+		return 0;
+	if(p[0] == 0x88 && (p[1] == 0x07 || p[1] == 0x08 ||
+	   (p[1]&0xf0) == 0xb0 || (p[1]&0xf0) == 0xc0))
+		return 0;
+	return -1;
+}
+
+static int
+alpsidentify(uchar *e7, uchar *ec)
+{
+	uchar e6[3];
+	int r;
+
+	memset(e6, 0, sizeof e6);
+	memset(e7, 0, 3);
+	memset(ec, 0, 3);
+	r = -1;
+	if(alpsrpt(0xE6, e6) < 0
+	|| alpsrpt(0xE7, e7) < 0
+	|| alpsrpt(0xEC, ec) < 0)
+		print("mouse: ALPS reports failed: E6 %2.2ux %2.2ux %2.2ux "
+			"E7 %2.2ux %2.2ux %2.2ux EC %2.2ux %2.2ux %2.2ux\n",
+			e6[0], e6[1], e6[2],
+			e7[0], e7[1], e7[2],
+			ec[0], ec[1], ec[2]);
+	else if((e6[0]&0xf8) != 0 || e6[1] != 0
+	|| (e6[2] != 10 && e6[2] != 100))
+		print("mouse: ALPS bad E6 %2.2ux %2.2ux %2.2ux\n",
+			e6[0], e6[1], e6[2]);
+	else
+		r = 0;
+	alpsleave();
+	return r;
+}
+
+static int
+alpsreset(void)
+{
+	uchar p[2];
+
+	if(i8042auxreply(0xFF, p, 2) < 0)
+		return -1;
+	return 0;
+}
+
+static int
+alpsaddr(int addr)
+{
+	if(i8042auxcmd(0xEC) < 0)
+		return -1;
+	if(alpsnib((addr>>12)&0xf) < 0
+	|| alpsnib((addr>>8)&0xf) < 0
+	|| alpsnib((addr>>4)&0xf) < 0
+	|| alpsnib(addr&0xf) < 0)
+		return -1;
+	return 0;
+}
+
+static int
+alpsreadreg(int addr)
+{
+	uchar p[3];
+
+	if(alpsaddr(addr) < 0)
+		return -1;
+	if(i8042auxreply(0xE9, p, 3) < 0)
+		return -1;
+	if(((p[0]<<8)|p[1]) != addr)
+		return -1;
+	return p[2];
+}
+
+static int
+alpswritenib(int v)
+{
+	if(alpsnib((v>>4)&0xf) < 0)
+		return -1;
+	return alpsnib(v&0xf);
+}
+
+static int
+alpswritereg(int addr, int v)
+{
+	if(alpsaddr(addr) < 0)
+		return -1;
+	return alpswritenib(v);
+}
+
+/*
+ * Put a DualPoint touchpad (protocol V7, DualPoint Stick behind it) into
+ * absolute mode.  This follows the Linux ALPS v7 setup: enter command
+ * mode, read the pitch registers, enable the trackstick/absolute bits
+ * in 0xc2c4 and leave command mode.
+ */
+static int
+alpsinit(void)
+{
+	uchar e7[3], ec[3];
+	int r, step;
+
+	disstream();
+	i8042auxflush();
+	if(alpsreset() < 0)
+		print("mouse: ALPS reset failed\n");
+	i8042auxflush();
+	disstream();
+	i8042auxflush();
+	if(alpsidentify(e7, ec) < 0){
+		print("mouse: ALPS identify failed\n");
+		return -1;
+	}
+	if(ec[0] != 0x88 || ((ec[1]&0xf0) != 0xb0
+	&& (ec[1]&0xf0) != 0xc0)){
+		print("mouse: unsupported ALPS E7 %2.2ux %2.2ux %2.2ux "
+			"EC %2.2ux %2.2ux %2.2ux\n",
+			e7[0], e7[1], e7[2], ec[0], ec[1], ec[2]);
+		return -1;
+	}
+	step = 1;
+	if(alpsenter() < 0)
+		goto Err;
+	step = 2;
+	if(alpsreadreg(0xc2d9) < 0)
+		goto Err;
+	step = 3;
+	if(alpsreadreg(0xc397) < 0 || alpsreadreg(0xc398) < 0)
+		goto Err;
+	step = 4;
+	if(alpswritereg(0xc2c9, 0x64) < 0)
+		goto Err;
+	step = 5;
+	r = alpsreadreg(0xc2c4);
+	if(r < 0)
+		goto Err;
+	step = 6;
+	if(alpswritenib(r | 0x02) < 0)
+		goto Err;
+	if(alpsleave() < 0)
+		return -1;
+	return 0;
+Err:
+	print("mouse: ALPS setup failed at step %d\n", step);
+	alpsleave();
+	return -1;
+}
+
 void
 mousectl(Cmdbuf *cb)
 {
@@ -565,6 +802,16 @@ mousectl(Cmdbuf *cb)
 		i8042auxcmd(0x64);
 		i8042auxcmd(0xF3);
 		i8042auxcmd(0x50);
+		i8042auxcmd(0xF4);
+		break;
+	case CMalps:
+		intellimouse = 0;
+		if(alpsinit() < 0)
+			error("not an ALPS touchpad");
+		synaptic = 0;
+		packetsize = 6;
+		mousehwaccel = 0;
+		i8042auxenable(alpsmouseputc);
 		i8042auxcmd(0xF4);
 		break;
 	case CMps2intellimouse:

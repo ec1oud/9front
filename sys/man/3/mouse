@@ -236,11 +236,10 @@ shift key is pressed, the right mouse button generates middle-button events.
 The
 .B touchpadraw
 file returns the raw, framed device packets of a touchpad that reports
-them (currently a PS/2 Synaptics touchpad switched into absolute mode with
-the
+them (a PS/2 Synaptics touchpad switched into absolute mode with the
 .B synaptic
-.B mousectl
-message).
+message, or an ALPS DualPoint touchpad switched with
+.BR alps ).
 While it is open the kernel diverts the packets to the reader instead of
 decoding them itself, so a userspace driver such as
 .IR tpad (8)
