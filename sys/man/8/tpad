@@ -1,10 +1,10 @@
 .TH TPAD 8
 .SH NAME
-aux/tpad \- PS/2 Synaptics touchpad gestures
+aux/tpad \- PS/2 Synaptics or ALPS touchpad gestures
 .SH SYNOPSIS
 .B aux/tpad
 [
-.B -dp
+.B -adp
 ]
 [
 .B -D
@@ -13,14 +13,21 @@ aux/tpad \- PS/2 Synaptics touchpad gestures
 ...
 .SH DESCRIPTION
 .I Tpad
-drives a PS/2 Synaptics touchpad from userspace, adding multi-finger
-gestures the kernel mouse driver does not provide.
+drives a PS/2 Synaptics or ALPS DualPoint touchpad from userspace, adding
+multi-finger gestures the kernel mouse driver does not provide.
 .PP
 It writes
 .B synaptic
 to
 .B #m/mousectl
-to put the pad into absolute mode, then reads the raw packets from
+to put the pad into absolute mode; if the pad turns out to be an ALPS
+DualPoint, it switches it with
+.B alps
+instead.  The
+.B -a
+flag skips the Synaptics attempt and uses
+.B alps
+directly.  It reads the raw packets from
 .B #m/touchpadraw
 (see
 .IR mouse (3)),
@@ -54,7 +61,8 @@ middle menu button; it stays held while a finger remains on the pad, so
 sliding to a menu item and lifting selects it.
 Basic PS/2 Synaptics reports only one finger's position plus a count, so
 the menu gestures work from the finger count while two-finger tracking is
-limited.
+limited.  ALPS V7 reports two positions and a finger count, and its
+DualPoint Stick packets are passed through as relative motion.
 .PP
 The
 .B -d
@@ -79,16 +87,18 @@ The knobs are the gesture-engine ones shared with
 .BR jump ,
 and
 .B tapclick
-to disable tap-to-click), plus this driver's Synaptics decode
+to disable tap-to-click), plus this driver's decode
 .RB ( xmin ,
 .BR xmax ,
 .BR ymin ,
 .BR ymax
-for the coordinate range,
+for the Synaptics coordinate range,
 .B zmin
-pressure floor, and
+pressure floor,
 .B wpalm
-palm-width cutoff).
+palm-width cutoff, and
+.B alpsbuttonpad
+to have ALPS button-area bits count as fingers).
 Since
 .I tpad
 restarts cheaply, re-run it with new values to tune by feel.
