@@ -496,17 +496,23 @@ disstream(void)
 	}
 }
 
+/*
+ * Enter Synaptics absolute mode: set scale 1:1 to begin a sliced
+ * command, send mode byte 0x85 (absolute, disable gesture, Wmode) in
+ * four 2-bit resolutions, then the mode command.
+ */
 static void
 setabs(void)
 {
 	disstream();
 
+	i8042auxcmd(0xE6);
 	i8042auxcmd(0xE8);
 	i8042auxcmd(2);
 	i8042auxcmd(0xE8);
 	i8042auxcmd(0);
 	i8042auxcmd(0xE8);
-	i8042auxcmd(0);
+	i8042auxcmd(1);
 	i8042auxcmd(0xE8);
 	i8042auxcmd(1);
 	i8042auxcmd(0xF3);
