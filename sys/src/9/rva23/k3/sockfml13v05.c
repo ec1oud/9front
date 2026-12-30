@@ -24,6 +24,7 @@ enum {
 	I2c4Sda		= 51,
 	I2c4Func	= 5,
 	Touchpadint	= 26,
+	VccCamDmic	= 100,
 };
 
 static Gpiopin fml13v05pins[] = {
@@ -34,6 +35,7 @@ static Gpiopin fml13v05pins[] = {
 {76,	"PCIE_E_PERSTn"},
 {77,	"PCIE_E_WAKEn"},
 {78,	"PCIE_E_CLKREQn"},
+{100,	"VCC_CAM_DMIC"},
 {101,	"SOC_eDP0_PWR_EN"},
 {106,	"SOC_eDP0_BL_PWM"},
 {118,	"SOC_eDP0_BL_EN"},
@@ -63,8 +65,11 @@ fml13v05pads(void)
 	fml13v05pad(pinctrl, I2c4Scl, I2c4Func, PadDrive25mA, PadPullUp);
 	fml13v05pad(pinctrl, I2c4Sda, I2c4Func, PadDrive25mA, PadPullUp);
 	fml13v05pad(pinctrl, Touchpadint, 0, PadDrive25mA3v3, PadPullUp);
+	fml13v05pad(pinctrl, VccCamDmic, 0, PadDrive25mA3v3, PadPullUp);
 	coherence();
 	vunmap(pinctrl, PinctrlSize);
+	/* VCC_CAM_DMIC also powers the CM32183 ALS on i2c4 */
+	gpioout(VccCamDmic, 1);
 }
 
 static void
