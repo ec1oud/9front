@@ -169,37 +169,44 @@ putaddr(I2Cdev *dev, int isread, uchar *pkt, vlong addr)
 	return o;
 }
 
+static int
+i2cxfer(I2Cdev *dev, int read, void *data, int len, vlong addr)
+{
+	uchar sbuf[138], *pkt;
+	int o, n;
+
+	pkt = sbuf;
+	o = putaddr(dev, read, pkt, addr);
+	if(o+len > sizeof sbuf){
+		pkt = malloc(o+len);
+		if(pkt == nil)
+			error(Enomem);
+		o = putaddr(dev, read, pkt, addr);
+	}
+	if(read){
+		n = i2cbusio(dev, pkt, o, len) - o;
+		if(n > 0)
+			memmove(data, pkt+o, n);
+	}else{
+		if(len > 0)
+			memmove(pkt+o, data, len);
+		n = i2cbusio(dev, pkt, o+len, 0) - o;
+	}
+	if(pkt != sbuf)
+		free(pkt);
+	return n;
+}
+
 int
 i2csend(I2Cdev *dev, void *data, int len, vlong addr)
 {
-	uchar pkt[138];
-	int o;
-
-	o = putaddr(dev, 0, pkt, addr);
-	if(o+len > sizeof(pkt))
-		len = sizeof(pkt)-o;
-
-	if(len > 0)
-		memmove(pkt+o, data, len);
-
-	return i2cbusio(dev, pkt, o + len, 0) - o;
+	return i2cxfer(dev, 0, data, len, addr);
 }
-	
+
 int
 i2crecv(I2Cdev *dev, void *data, int len, vlong addr)
 {
-	uchar pkt[138];
-	int o;
-
-	o = putaddr(dev, 1, pkt, addr);
-	if(o+len > sizeof(pkt))
-		len = sizeof(pkt)-o;
-
-	len = i2cbusio(dev, pkt, o, len) - o;
-	if(len > 0)
-		memmove(data, pkt+o, len);
-
-	return  len;
+	return i2cxfer(dev, 1, data, len, addr);
 }
 
 int
