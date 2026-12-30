@@ -1,0 +1,77 @@
+.TH I2CHID 8
+.SH NAME
+aux/i2chid \- HID-over-I2C touchpad gestures
+.SH SYNOPSIS
+.B aux/i2chid
+[
+.B -dp
+]
+[
+.B -D
+.I name=value
+]
+...
+.SH DESCRIPTION
+.I I2chid
+drives an HID-over-I2C precision touchpad from userspace, decoding its
+multitouch reports and passing them to the shared gesture engine
+(see
+.IR tpad (8)
+and
+.IR nusb (4)).
+It talks to the kernel I2C device directly, currently the FML13V05
+touchpad at
+.BR #J/i2c4/i2c.2c .
+.PP
+It reads the HID descriptor from the device, sends feature reports to
+select multitouch (Windows Precision Touchpad) input mode, then polls
+the input register.  Report ID 1 is decoded into contacts: slots with
+the Tip Switch bit set become touching fingers, and their positions are
+normalised to the 0..2^31 span expected by the gesture engine.  The
+physical button bits are passed through as button 1.
+.PP
+The gestures are the same as for a USB precision touchpad; see
+.IR nusb (4):
+one finger moves the pointer, two fingers scroll, a quick tap or physical
+click is button 1, and a light tap of a second or a second and third
+finger while one finger rests arms the right or middle menu button.
+.PP
+The
+.B -d
+flag traces raw reports and decoded contacts to standard error.
+.B -p
+prints the current tunables (as
+.I name value
+pairs) and exits.
+.B -D
+.I name=value
+sets a tunable; it may be repeated.
+The knobs are the gesture-engine ones shared with
+.IR nusb (4)
+.RB ( gainx ,
+.BR gainy ,
+.BR scroll ,
+.BR taptime ,
+.BR taptravel ,
+.BR suppress ,
+.BR scrollstart ,
+.BR menutime ,
+.BR jump ,
+and
+.BR tapclick ),
+plus
+.BR xmax ,
+.BR ymax ,
+.BR flipx ,
+and
+.B flipy
+to adjust the coordinate range or orientation.
+.SH SOURCE
+.B /sys/src/cmd/aux/i2chid.c
+.SH "SEE ALSO"
+.IR tpad (8),
+.IR nusb (4)
+.SH BUGS
+The I2C bus, address, and coordinate range are fixed for the FML13V05
+touchpad.  The input register is polled rather than using the touchpad
+interrupt.

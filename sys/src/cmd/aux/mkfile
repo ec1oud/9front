@@ -23,6 +23,7 @@ TARG=\
 	getflags\
 	icanhasmsi\
 	icanhasvmx\
+	i2chid\
 	lines\
 	listen\
 	listen1\
